@@ -1,0 +1,1325 @@
+"""大A游资动向 - 本地轻量后端服务（零第三方依赖）。
+
+提供：
+1. 静态文件托管（web/index.html, jquery.min.js）
+2. 代理转发（/status, /proxy）
+3. 大盘全景与情绪周期（/api/market/overview）
+4. 行业/概念板块资金排行（/api/sectors）
+5. 双源 7x24 政策与财经快讯（/api/news）
+6. 个股综合操作建议：纯本地规则引擎（/api/advice）
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import smtplib
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from email.mime.text import MIMEText
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+WEB_DIR = os.path.dirname(os.path.abspath(__file__))
+if WEB_DIR not in sys.path:
+    sys.path.insert(0, WEB_DIR)
+
+import phase_tracker
+import recommender
+import signal_tracker
+import stock_intel
+import strategy_backtest
+import tech_analyzer
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+ALLOWED_PROXY_HOSTS = {
+    "applhb.longhuvip.com",
+    "push2ex.eastmoney.com",
+    "datacenter-web.eastmoney.com",
+    "searchapi.eastmoney.com",
+}
+
+EM_UT_POOL = "7eea3edcaed734bea9cbfc24409ed989"
+EM_UT_LIST = "bd1d9ddb04089700cf9c27f6f7426281"
+
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict[str, tuple[float, Any]] = {}
+_AUTO_BACKFILL_LOCK = threading.Lock()
+_AUTO_BACKFILL_DONE = False
+
+POSITIVE_WORDS = (
+    "利好", "突破", "涨停", "增持", "回购", "中标", "大单", "净流入", "支持",
+    "鼓励", "补贴", "降准", "降息", "宽松", "新高", "复苏", "超预期", "规划",
+    "推进", "加速", "印发", "批复", "重大进展", "算力", "半导体", "国产替代",
+)
+NEGATIVE_WORDS = (
+    "利空", "跌停", "减持", "预亏", "亏损", "立案", "调查", "处罚", "警示函",
+    "退市", "解禁", "暴跌", "跳水", "净流出", "下修", "违约", "诉讼", "终止",
+    "暂停", "风险提示", "问询函",
+)
+POLICY_WORDS = (
+    "国务院", "发改委", "央行", "证监会", "工信部", "财政部", "商务部",
+    "国常会", "政治局", "政策", "意见", "通知", "方案", "条例", "关税", "补贴",
+)
+
+
+def get_port() -> int:
+    try:
+        return int(os.environ.get("PORT") or "18888")
+    except ValueError:
+        return 18888
+
+
+def cache_get(key: str, ttl: float) -> Any | None:
+    with _CACHE_LOCK:
+        entry = _CACHE.get(key)
+        if entry and (time.time() - entry[0]) < ttl:
+            return entry[1]
+    return None
+
+
+def cache_set(key: str, val: Any) -> Any:
+    with _CACHE_LOCK:
+        _CACHE[key] = (time.time(), val)
+    return val
+
+
+def http_get_text(url: str, encoding: str = "utf-8", timeout: float = 8.0) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode(encoding, errors="replace")
+
+
+def http_get_json(url: str, timeout: float = 8.0) -> Any:
+    return json.loads(http_get_text(url, "utf-8", timeout))
+
+
+def fetch_indices() -> list[dict[str, Any]]:
+    """获取四大核心指数实时行情（腾讯接口）。"""
+    codes = "sh000001,sz399001,sz399006,sh000688"
+    raw = http_get_text(f"https://qt.gtimg.cn/q={codes}", encoding="gbk", timeout=6.0)
+    out = []
+    for line in raw.strip().splitlines():
+        parts = line.split("~")
+        if len(parts) <= 37:
+            continue
+        try:
+            amount_wan = float(parts[37] or 0)
+        except ValueError:
+            amount_wan = 0.0
+        out.append({
+            "name": parts[1],
+            "code": parts[2],
+            "price": float(parts[3] or 0),
+            "pct": float(parts[32] or 0),
+            "amount_yi": round(amount_wan / 10000.0, 2),
+        })
+    return out
+
+
+def fetch_zt_pool(date_str: str) -> list[dict[str, Any]]:
+    d = date_str.replace("-", "")
+    url = (
+        f"https://push2ex.eastmoney.com/getTopicZTPool?ut={EM_UT_POOL}"
+        f"&dpt=wz.ztzt&Pageindex=0&Pagesize=500&sort=fbt:asc&date={d}"
+    )
+    data = http_get_json(url, timeout=8.0)
+    return (data.get("data") or {}).get("pool") or []
+
+
+def classify_emotion(pool: list[dict[str, Any]], indices: list[dict[str, Any]]) -> dict[str, Any]:
+    """根据涨停梯队与指数表现计算 6 阶段情绪周期。"""
+    zt_count = len(pool)
+    first_board = sum(1 for p in pool if int(p.get("lbc") or 1) == 1)
+    ge2 = sum(1 for p in pool if int(p.get("lbc") or 1) >= 2)
+    max_height = max((int(p.get("lbc") or 1) for p in pool), default=0)
+    broken_total = sum(int(p.get("zbc") or 0) for p in pool)
+    seal_rate = round(zt_count / (zt_count + broken_total) * 100, 1) if (zt_count + broken_total) else 0.0
+
+    # 借鉴 NiuCap market_phase 标定阈值做单日情绪定性
+    if ge2 >= 50 or first_board >= 220:
+        phase, label, color = "climax", "高潮", "#ff5252"
+        advice = "短线情绪高潮，注意次日分化与高位接力风险，不宜盲目追高后排杂毛。"
+    elif max_height >= 7 and ge2 >= 15:
+        phase, label, color = "rally", "主升", "#ff7043"
+        advice = "主升周期特征明显，聚焦核心主线龙头及分歧低吸机会。"
+    elif max_height <= 4 and ge2 <= 6 and first_board <= 24:
+        phase, label, color = "ice", "冰点", "#448aff"
+        advice = "市场情绪处于冰点，防守为主，仅观察抗跌逆势题材或等待放量首阳。"
+    elif ge2 >= 8 and seal_rate >= 65.0:
+        phase, label, color = "ignite", "启动", "#00e676"
+        advice = "情绪有启动回暖迹象，可关注前排首板及新催化题材持续性。"
+    elif seal_rate > 0 and seal_rate < 57.0 and ge2 < 12:
+        phase, label, color = "ebb", "退潮", "#ffd740"
+        advice = "炸板偏多、连板晋级受阻，警惕退潮杀跌，严格控制仓位。"
+    else:
+        phase, label, color = "repair", "修复", "#b0bec5"
+        advice = "情绪处于震荡修复期，重个股逻辑与主线聚焦，避免频繁追涨杀跌。"
+
+    # 统计涨停行业分布 Top 8
+    hy_counts: dict[str, int] = {}
+    for p in pool:
+        hy = str(p.get("hybk") or "").strip()
+        if hy:
+            hy_counts[hy] = hy_counts.get(hy, 0) + 1
+    top_hy = sorted(hy_counts.items(), key=lambda x: x[1], reverse=True)[:8]
+
+    sh_pct = indices[0]["pct"] if indices else 0.0
+    if sh_pct <= -1.0 and phase not in ("ice", "ebb"):
+        advice += "（指数偏弱，注意大盘系统性拖累）"
+
+    return {
+        "phase": phase,
+        "label": label,
+        "color": color,
+        "advice": advice,
+        "zt_count": zt_count,
+        "first_board": first_board,
+        "ge2_count": ge2,
+        "max_height": max_height,
+        "broken_total": broken_total,
+        "seal_rate": seal_rate,
+        "top_zt_industries": [{"name": k, "count": v} for k, v in top_hy],
+    }
+
+
+def get_market_overview(date_str: str) -> dict[str, Any]:
+    global _AUTO_BACKFILL_DONE
+    cache_key = f"market:{date_str}"
+    cached = cache_get(cache_key, 30.0)
+    if cached is not None:
+        return cached
+
+    if not _AUTO_BACKFILL_DONE:
+        with _AUTO_BACKFILL_LOCK:
+            if not _AUTO_BACKFILL_DONE:
+                _AUTO_BACKFILL_DONE = True
+                try:
+                    if len(phase_tracker.load_history()) < 5:
+                        phase_tracker.backfill_recent_history(
+                            fetch_zt_pool, classify_emotion, target_days=15, end_date=date_str
+                        )
+                except Exception:
+                    pass
+
+    indices = fetch_indices()
+    pool = fetch_zt_pool(date_str)
+    emotion = classify_emotion(pool, indices)
+    try:
+        tracked = phase_tracker.update_and_classify(date_str, emotion)
+        emotion["phase"] = tracked["phase"]
+        emotion["label"] = tracked["label"]
+        emotion["color"] = tracked["color"]
+        advice = tracked["advice"]
+        sh_pct = indices[0]["pct"] if indices else 0.0
+        if sh_pct <= -1.0 and tracked["phase"] not in ("ice", "ebb"):
+            advice += "（指数偏弱，注意大盘系统性拖累）"
+        emotion["advice"] = advice
+        emotion["raw_phase"] = tracked["raw_phase"]
+        emotion["confirmed_days"] = tracked["confirmed_days"]
+        emotion["recent_trend"] = tracked["recent_trend"]
+    except Exception:
+        pass
+    total_amount = round(sum(i["amount_yi"] for i in indices[:2]), 2)  # 沪深两市成交额
+    res = {
+        "date": date_str,
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "indices": indices,
+        "sh_sz_amount_yi": total_amount,
+        "emotion": emotion,
+    }
+    return cache_set(cache_key, res)
+
+
+def get_sectors(sector_type: str = "industry", limit: int = 30) -> dict[str, Any]:
+    fs = "m:90+t:2+f:!50" if sector_type == "industry" else "m:90+t:3+f:!50"
+    cache_key = f"sectors:{sector_type}:{limit}"
+    cached = cache_get(cache_key, 30.0)
+    if cached is not None:
+        return cached
+
+    url = (
+        f"https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz={limit}&po=1&np=1"
+        f"&ut={EM_UT_LIST}&fltt=2&invt=2&fid=f3&fs={urllib.parse.quote(fs)}"
+        f"&fields=f12,f14,f2,f3,f62,f184,f128,f140,f136"
+    )
+    data = http_get_json(url, timeout=8.0)
+    diff = (data.get("data") or {}).get("diff") or []
+    rows = []
+    for item in diff:
+        net_in = float(item.get("f62") or 0)
+        rows.append({
+            "code": item.get("f12", ""),
+            "name": item.get("f14", ""),
+            "price": item.get("f2", 0),
+            "pct": float(item.get("f3") or 0),
+            "net_in_yi": round(net_in / 1e8, 2),
+            "net_in_pct": float(item.get("f184") or 0),
+            "lead_name": item.get("f128", ""),
+            "lead_code": item.get("f140", ""),
+            "lead_pct": float(item.get("f136") or 0),
+        })
+    res = {
+        "type": sector_type,
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "list": rows,
+    }
+    return cache_set(cache_key, res)
+
+
+def score_news_sentiment(text: str) -> tuple[str, bool]:
+    pos = sum(1 for w in POSITIVE_WORDS if w in text)
+    neg = sum(1 for w in NEGATIVE_WORDS if w in text)
+    is_policy = any(w in text for w in POLICY_WORDS)
+    if pos > neg:
+        return "利好", is_policy
+    if neg > pos:
+        return "利空", is_policy
+    return "中性", is_policy
+
+
+def fetch_sina_news() -> list[dict[str, Any]]:
+    url = (
+        "https://zhibo.sina.com.cn/api/zhibo/feed?callback=cb"
+        "&page=1&page_size=25&zhibo_id=152&tag_id=0&dire=f&dpc=1&pagesize=25"
+    )
+    raw = http_get_text(url, "utf-8", timeout=8.0)
+    idx = raw.find("cb(")
+    if idx < 0:
+        return []
+    payload, _ = json.JSONDecoder().raw_decode(raw[idx + 3:].lstrip())
+    items = (((payload.get("result") or {}).get("data") or {}).get("feed") or {}).get("list") or []
+    out = []
+    for it in items:
+        content = re.sub(r"<[^>]+>", "", str(it.get("rich_text") or "")).strip()
+        if not content:
+            continue
+        ctime = str(it.get("create_time") or "")
+        tm = ctime[11:16] if len(ctime) >= 16 else ctime
+        sent, is_policy = score_news_sentiment(content)
+        out.append({
+            "source": "新浪7×24",
+            "time": tm,
+            "ts_key": ctime,
+            "content": content,
+            "important": is_policy,
+            "policy": is_policy,
+            "sentiment": sent,
+        })
+    return out
+
+
+def fetch_ths_news() -> list[dict[str, Any]]:
+    url = "https://news.10jqka.com.cn/tapp/news/push/stock/?page=1&tag=&track=website&pagesize=25"
+    data = http_get_json(url, timeout=8.0)
+    items = (data.get("data") or {}).get("list") or []
+    out = []
+    for it in items:
+        title = str(it.get("title") or "").strip()
+        digest = str(it.get("digest") or "").strip()
+        content = f"【{title}】{digest}" if (title and digest and title not in digest) else (digest or title)
+        if not content:
+            continue
+        epoch = int(it.get("ctime") or 0)
+        dt_str = datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S") if epoch else ""
+        tm = dt_str[11:16] if len(dt_str) >= 16 else ""
+        sent, is_policy = score_news_sentiment(content)
+        red = str(it.get("color") or "") == "2"
+        out.append({
+            "source": "同花顺",
+            "time": tm,
+            "ts_key": dt_str,
+            "content": content,
+            "important": red or is_policy,
+            "policy": is_policy,
+            "sentiment": sent,
+        })
+    return out
+
+
+def get_news(limit: int = 40) -> dict[str, Any]:
+    cached = cache_get("news:latest", 30.0)
+    if cached is not None:
+        return cached
+
+    merged: list[dict[str, Any]] = []
+    errors: dict[str, str] = {}
+    for name, fn in (("sina", fetch_sina_news), ("ths", fetch_ths_news)):
+        try:
+            merged.extend(fn())
+        except Exception as e:
+            errors[name] = str(e)
+
+    # 指纹去重并按时间倒序
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    merged.sort(key=lambda x: x.get("ts_key", ""), reverse=True)
+    for item in merged:
+        fp = hashlib.md5(item["content"][:40].encode("utf-8")).hexdigest()
+        if fp in seen:
+            continue
+        seen.add(fp)
+        deduped.append(item)
+
+    res = {
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "errors": errors,
+        "list": deduped[:limit],
+    }
+    return cache_set("news:latest", res)
+
+
+def build_stock_advice(payload: dict[str, Any]) -> dict[str, Any]:
+    code = str(payload.get("code") or "").strip()
+    name = str(payload.get("name") or code).strip()
+    date_str = str(payload.get("date") or datetime.now().strftime("%Y-%m-%d")).strip()
+    net_buy_in = float(payload.get("netBuyIn") or 0)
+    seats = payload.get("seats") or []
+
+    market = get_market_overview(date_str)
+    news = get_news(20)
+
+    emotion = market.get("emotion", {})
+    phase = emotion.get("phase", "repair")
+
+    # 规则评分（满分 100）
+    score = 50
+    reasons = []
+    risks = []
+
+    if phase in ("rally", "ignite"):
+        score += 15
+        reasons.append(f"大盘处于「{emotion.get('label')}」阶段，短线容错率较高")
+    elif phase in ("ebb", "ice"):
+        score -= 15
+        risks.append(f"大盘处于「{emotion.get('label')}」阶段，需警惕系统性退潮拖累")
+    elif phase == "climax":
+        score -= 5
+        risks.append("市场情绪高潮，次日分歧概率大，追高风险高")
+
+    if net_buy_in > 0:
+        score += 12
+        reasons.append(f"龙虎榜资金呈净买入（约 {round(net_buy_in / 1e8, 2)} 亿）")
+    elif net_buy_in < 0:
+        score -= 12
+        risks.append(f"龙虎榜资金呈净卖出（约 {round(net_buy_in / 1e8, 2)} 亿）")
+
+    lasa_cnt = sum(1 for s in seats if "拉萨" in str(s))
+    jg_cnt = sum(1 for s in seats if "机构" in str(s))
+    if jg_cnt > 0:
+        score += 8
+        reasons.append(f"榜单出现机构专用席位（{jg_cnt} 席次）")
+    if lasa_cnt >= 2:
+        score -= 10
+        risks.append(f"散户席位（拉萨系）出现 {lasa_cnt} 次，筹码接力偏散")
+
+    # 匹配相关快讯（仅匹配个股名称或代码，避免无关政策快讯污染）
+    matched_news = [
+        n["content"][:90] for n in news.get("list", [])
+        if (name and name in n["content"]) or (code and code in n["content"])
+    ][:4]
+
+    # 技术面与筹码分布分析（网络或 K 线异常时优雅降级，不影响规则建议）
+    tech: dict[str, Any] | None = None
+    if code:
+        try:
+            tech = tech_analyzer.analyze_stock(code)
+            score += int(tech.get("tech_score_delta") or 0)
+        except Exception:
+            tech = None
+
+    # 个股行业、概念与近期公告情报（优雅降级）
+    intel: dict[str, Any] = {
+        "industry": "",
+        "concepts": [],
+        "risk_notices": [],
+        "positive_notices": [],
+        "intel_score_delta": 0,
+    }
+    if code:
+        try:
+            fetched_intel = stock_intel.fetch_stock_intel(code)
+            if isinstance(fetched_intel, dict):
+                intel = fetched_intel
+                score += int(intel.get("intel_score_delta") or 0)
+        except Exception:
+            pass
+
+    risk_notices = list(intel.get("risk_notices") or [])
+    positive_notices = list(intel.get("positive_notices") or [])
+    if risk_notices:
+        risks.append(f"近期公告风险提示（{len(risk_notices)}条）：{str(risk_notices[0])[:40]}")
+    if positive_notices:
+        reasons.append(f"近期公告利好（{len(positive_notices)}条）：{str(positive_notices[0])[:40]}")
+
+    score = max(10, min(95, score))
+    if score >= 70:
+        action = "偏多观察 / 逢分歧低吸"
+    elif score >= 45:
+        action = "中性观望 / 等待确认"
+    else:
+        action = "谨慎防守 / 逢高减仓"
+
+    return {
+        "code": code,
+        "name": name,
+        "date": date_str,
+        "mode": "rule",
+        "score": score,
+        "action": action,
+        "market_label": emotion.get("label"),
+        "reasons": reasons,
+        "risks": risks,
+        "matched_news": matched_news,
+        "industry": str(intel.get("industry") or ""),
+        "concepts": list(intel.get("concepts") or []),
+        "risk_notices": risk_notices,
+        "positive_notices": positive_notices,
+        "tech_score_delta": tech.get("tech_score_delta", 0) if tech else 0,
+        "trend_label": tech.get("trend_label") if tech else None,
+        "indicators": tech.get("indicators") if tech else None,
+        "levels": tech.get("levels") if tech else None,
+        "chip_distribution": tech.get("chip_distribution") if tech else None,
+        "chip_summary": tech.get("chip_summary", "") if tech else "",
+        "tech_signals": tech.get("tech_signals", []) if tech else [],
+    }
+
+
+# ==================== 自选股、多源监控池与异动提醒 ====================
+WATCHLIST_FILE = os.path.join(WEB_DIR, "watchlist.json")
+NOTIFY_FILE = os.path.join(WEB_DIR, "notify_config.json")
+_MONITOR_LOCK = threading.RLock()
+_MONITOR_ENABLED = True
+_MONITOR_INTERVAL = 20  # 秒
+_MONITOR_LAST_SCAN = ""
+_MONITOR_POOL_ITEMS: list[dict[str, Any]] = []
+_MONITOR_ALERTS: list[dict[str, Any]] = []  # 最新在前，最多保留 80 条
+_SNAP_HISTORY: dict[str, list[dict[str, float]]] = {}
+_ALERT_COOLDOWN: dict[str, float] = {}  # key=(code, kind) -> ts
+
+
+def _norm_code(raw: str) -> str:
+    digits = re.sub(r"\D", "", str(raw or ""))
+    return digits[-6:] if len(digits) >= 6 else ""
+
+
+def _to_tencent_symbol(code: str) -> str:
+    c = _norm_code(code)
+    if not c:
+        return ""
+    if c.startswith(("6", "5", "9")):
+        return "sh" + c
+    if c.startswith(("4", "8")):
+        return "bj" + c
+    return "sz" + c
+
+
+def _parse_opt_price(val: Any) -> float | None:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return round(num, 4) if num > 0 else None
+
+
+def load_watchlist() -> list[dict[str, Any]]:
+    if not os.path.isfile(WATCHLIST_FILE):
+        return []
+    try:
+        with open(WATCHLIST_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            out: list[dict[str, Any]] = []
+            for it in data:
+                if not isinstance(it, dict):
+                    continue
+                code = _norm_code(it.get("code", ""))
+                if not code:
+                    continue
+                entry: dict[str, Any] = {"code": code, "name": str(it.get("name", ""))}
+                for key in ("buy_low", "buy_high", "take_profit", "stop_loss"):
+                    val = _parse_opt_price(it.get(key))
+                    if val is not None:
+                        entry[key] = val
+                out.append(entry)
+            return out
+    except Exception:
+        pass
+    return []
+
+
+def save_watchlist(items: list[dict[str, Any]]) -> None:
+    with open(WATCHLIST_FILE, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False, indent=2)
+
+
+def load_notify_config() -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "smtp_host": os.environ.get("SMTP_HOST", ""),
+        "smtp_port": int(os.environ.get("SMTP_PORT") or 465),
+        "smtp_user": os.environ.get("SMTP_USER", ""),
+        "smtp_pass": os.environ.get("SMTP_PASS", ""),
+        "email_to": os.environ.get("NOTIFY_EMAIL_TO", ""),
+        "tg_bot_token": os.environ.get("TG_BOT_TOKEN", ""),
+        "tg_chat_id": os.environ.get("TG_CHAT_ID", ""),
+    }
+    if os.path.isfile(NOTIFY_FILE):
+        try:
+            with open(NOTIFY_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                for k, v in saved.items():
+                    if v not in (None, ""):
+                        cfg[k] = v
+        except Exception:
+            pass
+    return cfg
+
+
+def save_notify_config(data: dict[str, Any]) -> None:
+    cur = load_notify_config()
+    for k in ("smtp_host", "smtp_user", "smtp_pass", "email_to", "tg_bot_token", "tg_chat_id"):
+        if k in data:
+            val = str(data[k] or "").strip()
+            # 脱敏占位符不覆盖原密码/token
+            if val and set(val) != {"*"}:
+                cur[k] = val
+            elif val == "":
+                cur[k] = ""
+    if "smtp_port" in data:
+        try:
+            cur["smtp_port"] = int(data["smtp_port"] or 465)
+        except ValueError:
+            cur["smtp_port"] = 465
+    with open(NOTIFY_FILE, "w", encoding="utf-8") as f:
+        json.dump(cur, f, ensure_ascii=False, indent=2)
+
+
+def masked_notify_config() -> dict[str, Any]:
+    cfg = load_notify_config()
+    return {
+        "smtp_host": cfg.get("smtp_host", ""),
+        "smtp_port": cfg.get("smtp_port", 465),
+        "smtp_user": cfg.get("smtp_user", ""),
+        "smtp_pass": "******" if cfg.get("smtp_pass") else "",
+        "email_to": cfg.get("email_to", ""),
+        "tg_bot_token": "******" if cfg.get("tg_bot_token") else "",
+        "tg_chat_id": cfg.get("tg_chat_id", ""),
+        "email_ready": bool(cfg.get("smtp_host") and cfg.get("smtp_user") and cfg.get("smtp_pass") and cfg.get("email_to")),
+        "tg_ready": bool(cfg.get("tg_bot_token") and cfg.get("tg_chat_id")),
+    }
+
+
+def _send_email_sync(cfg: dict[str, Any], subject: str, body: str) -> str | None:
+    if not (cfg.get("smtp_host") and cfg.get("smtp_user") and cfg.get("smtp_pass") and cfg.get("email_to")):
+        return "邮件配置不完整"
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = subject
+    msg["From"] = cfg["smtp_user"]
+    msg["To"] = cfg["email_to"]
+    port = int(cfg.get("smtp_port") or 465)
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(cfg["smtp_host"], port, timeout=10) as s:
+                s.login(cfg["smtp_user"], cfg["smtp_pass"])
+                s.sendmail(cfg["smtp_user"], [cfg["email_to"]], msg.as_string())
+        else:
+            with smtplib.SMTP(cfg["smtp_host"], port, timeout=10) as s:
+                s.starttls()
+                s.login(cfg["smtp_user"], cfg["smtp_pass"])
+                s.sendmail(cfg["smtp_user"], [cfg["email_to"]], msg.as_string())
+        return None
+    except Exception as e:
+        return str(e)
+
+
+def _send_tg_sync(cfg: dict[str, Any], text: str) -> str | None:
+    token = cfg.get("tg_bot_token", "")
+    chat_id = cfg.get("tg_chat_id", "")
+    if not (token and chat_id):
+        return "Telegram 配置不完整"
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": UA},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        return None if res.get("ok") else str(res)
+    except Exception as e:
+        return str(e)
+
+
+def dispatch_alert_notifications(alert: dict[str, Any]) -> None:
+    cfg = load_notify_config()
+    title = f"[游资异动] {alert['name']}({alert['code']}) {alert['signal']}"
+    body = (
+        f"标的：{alert['name']} ({alert['code']})\n"
+        f"信号：{alert['signal']}（{alert['direction']}）\n"
+        f"现价：{alert['price']} | 涨幅：{alert['pct']:+.2f}% | 量比：{alert['vol_ratio']:.2f} | 换手：{alert['turnover']:.2f}%\n"
+        f"来源：{', '.join(alert['sources'])}\n"
+        f"详情：{alert['detail']}\n"
+        f"时间：{alert['time']}"
+    )
+    if cfg.get("smtp_host") and cfg.get("smtp_user") and cfg.get("smtp_pass") and cfg.get("email_to"):
+        threading.Thread(target=_send_email_sync, args=(cfg, title, body), daemon=True).start()
+    if cfg.get("tg_bot_token") and cfg.get("tg_chat_id"):
+        threading.Thread(target=_send_tg_sync, args=(cfg, title + "\n" + body), daemon=True).start()
+
+
+def build_monitor_pool(force: bool = False) -> list[dict[str, Any]]:
+    """合并 4 大数据源构建去重监控池（自选股 + 近期龙虎榜 + 股吧热榜 + 热门板块领涨股）。"""
+    if not force:
+        cached = cache_get("monitor:pool_raw", 300.0)
+        if cached is not None:
+            return cached
+
+    pool_map: dict[str, dict[str, Any]] = {}
+
+    def add_stock(code: str, name: str, source: str) -> None:
+        c = _norm_code(code)
+        if not c:
+            return
+        if c not in pool_map:
+            pool_map[c] = {"code": c, "name": name or c, "sources": []}
+        elif name and pool_map[c]["name"] == c:
+            pool_map[c]["name"] = name
+        if source not in pool_map[c]["sources"]:
+            pool_map[c]["sources"].append(source)
+
+    # 1. 自选股
+    for w in load_watchlist():
+        add_stock(w["code"], w.get("name", ""), "自选")
+
+    # 2. 近期龙虎榜前 25 只
+    try:
+        lhb_data = http_get_json(
+            "https://applhb.longhuvip.com/w1/api/index.php?st=25&a=GetStockList&c=LongHuBang&Index=0&apiv=w34&Type=2",
+            timeout=6.0,
+        )
+        for row in (lhb_data.get("list") or [])[:25]:
+            add_stock(row.get("ID", ""), row.get("Name", ""), "龙虎榜")
+    except Exception:
+        pass
+
+    # 3. 股吧热门排行 Top 25
+    try:
+        req = urllib.request.Request(
+            "https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
+            data=json.dumps({
+                "appId": "appId01", "globalId": "786e4c21-70dc-435a-93bb-38",
+                "marketType": "", "pageNo": 1, "pageSize": 25,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": UA},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6.0) as r:
+            guba = json.loads(r.read().decode("utf-8"))
+        for row in guba.get("data") or []:
+            add_stock(row.get("sc", ""), "", "股吧热榜")
+    except Exception:
+        pass
+
+    # 4. 热门板块（行业 + 概念前 10）领涨股
+    for stype in ("industry", "concept"):
+        try:
+            sec = get_sectors(stype, 10)
+            for row in sec.get("list") or []:
+                add_stock(row.get("lead_code", ""), row.get("lead_name", ""), "热门板块")
+        except Exception:
+            pass
+
+    result = list(pool_map.values())[:80]
+    return cache_set("monitor:pool_raw", result)
+
+
+def fetch_batch_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
+    """通过腾讯批量接口拉取实时报价（每批最多 45 只）。"""
+    out: dict[str, dict[str, Any]] = {}
+    syms = [_to_tencent_symbol(c) for c in codes]
+    syms = [s for s in syms if s]
+    for i in range(0, len(syms), 45):
+        chunk = syms[i:i + 45]
+        try:
+            raw = http_get_text(f"https://qt.gtimg.cn/q={','.join(chunk)}", encoding="gbk", timeout=6.0)
+        except Exception:
+            continue
+        for line in raw.strip().splitlines():
+            p = line.split("~")
+            if len(p) < 50:
+                continue
+            c = _norm_code(p[2])
+            if not c:
+                continue
+            try:
+                price = float(p[3] or 0)
+                prev_close = float(p[4] or 0)
+                open_px = float(p[5] or 0)
+                pct = float(p[32] or 0)
+                high = float(p[33] or 0)
+                low = float(p[34] or 0)
+                turnover = float(p[38] or 0)
+                vol_ratio = float(p[49] or 0) if len(p) > 49 and p[49] else 0.0
+                amount_wan = float(p[37] or 0)
+            except ValueError:
+                continue
+            out[c] = {
+                "code": c,
+                "name": p[1],
+                "price": price,
+                "prev_close": prev_close,
+                "open": open_px,
+                "high": high,
+                "low": low,
+                "pct": pct,
+                "turnover": turnover,
+                "vol_ratio": vol_ratio,
+                "amount_yi": round(amount_wan / 10000.0, 2),
+            }
+    return out
+
+
+def _detect_stock_anomaly(q: dict[str, Any], sources: list[str]) -> list[dict[str, Any]]:
+    """根据分时快照斜率、量比、换手与日内回撤识别游资吸筹/点火/出货异动。"""
+    code = q["code"]
+    price = q["price"]
+    prev_close = q["prev_close"]
+    high = q["high"]
+    pct = q["pct"]
+    turnover = q["turnover"]
+    vol_ratio = q["vol_ratio"]
+    if price <= 0 or prev_close <= 0:
+        return []
+
+    hist = _SNAP_HISTORY.setdefault(code, [])
+    hist.append({"ts": time.time(), "pct": pct, "price": price})
+    if len(hist) > 12:
+        del hist[:-12]
+
+    signals = []
+    high_pct = (high - prev_close) / prev_close * 100.0 if high > 0 else pct
+    pullback_pct = (high - price) / high * 100.0 if high > 0 else 0.0
+
+    # 1. 短时急拉点火（对比历史快照或日内强势放量拉升）
+    delta_pct = pct - hist[0]["pct"] if len(hist) >= 2 else 0.0
+    if delta_pct >= 2.0 or (pct >= 4.0 and vol_ratio >= 1.8 and pullback_pct <= 1.2):
+        signals.append({
+            "kind": "ignite",
+            "direction": "拉升/点火",
+            "signal": "短时急拉点火" if delta_pct >= 2.0 else "放量强势拉升",
+            "detail": f"涨幅 {pct:+.2f}%（短时变化 {delta_pct:+.2f}%），量比 {vol_ratio:.2f}，换手 {turnover:.2f}%",
+        })
+
+    # 2. 低位温和放量吸筹/试盘
+    elif 1.5 <= pct <= 5.5 and vol_ratio >= 1.6 and turnover >= 3.0 and pullback_pct <= 1.5:
+        signals.append({
+            "kind": "accumulate",
+            "direction": "吸筹/试盘",
+            "signal": "温和放量推升",
+            "detail": f"稳步走强 {pct:+.2f}%，量比 {vol_ratio:.2f}，换手 {turnover:.2f}%，接近日内高点",
+        })
+
+    # 3. 冲高回落 / 拉高出货
+    if high_pct >= 4.0 and pullback_pct >= 2.8:
+        signals.append({
+            "kind": "pullback",
+            "direction": "出货/风险",
+            "signal": "冲高回落派发",
+            "detail": f"日内最高 {high_pct:+.2f}%，当前回落 {pullback_pct:.2f}% 至 {pct:+.2f}%，注意资金出货",
+        })
+
+    # 4. 涨停炸板
+    limit_pct = 19.5 if code.startswith(("30", "68")) else (29.5 if code.startswith(("4", "8")) else 9.8)
+    if high_pct >= limit_pct and pct < high_pct - 0.5:
+        signals.append({
+            "kind": "broken_limit",
+            "direction": "出货/风险",
+            "signal": "涨停炸板分歧",
+            "detail": f"触及涨停后开板，当前回落至 {pct:+.2f}%，换手 {turnover:.2f}%",
+        })
+
+    now_ts = time.time()
+    out = []
+    for s in signals:
+        ckey = f"{code}:{s['kind']}"
+        if now_ts - _ALERT_COOLDOWN.get(ckey, 0.0) < 600.0:
+            continue
+        _ALERT_COOLDOWN[ckey] = now_ts
+        out.append({
+            "code": code,
+            "name": q["name"],
+            "price": price,
+            "pct": pct,
+            "vol_ratio": vol_ratio,
+            "turnover": turnover,
+            "sources": sources,
+            "time": datetime.now().strftime("%H:%M:%S"),
+            **s,
+        })
+    return out
+
+
+def _check_price_target_alerts(
+    q: dict[str, Any], target: dict[str, Any], sources: list[str]
+) -> list[dict[str, Any]]:
+    """Check current price against optional watchlist buy/take-profit/stop-loss targets."""
+    price = float(q.get("price") or 0)
+    if price <= 0 or not target:
+        return []
+
+    code = q["code"]
+    buy_low = _parse_opt_price(target.get("buy_low"))
+    buy_high = _parse_opt_price(target.get("buy_high"))
+    take_profit = _parse_opt_price(target.get("take_profit"))
+    stop_loss = _parse_opt_price(target.get("stop_loss"))
+
+    signals: list[dict[str, str]] = []
+    if buy_low is not None and buy_high is not None:
+        lo, hi = min(buy_low, buy_high), max(buy_low, buy_high)
+        if lo <= price <= hi:
+            signals.append({
+                "kind": "price_buy",
+                "direction": "到价低吸",
+                "signal": "到价低吸",
+                "detail": f"现价 {price:.2f} 进入预设低吸区间 [{lo:.2f} ~ {hi:.2f}]",
+            })
+    elif buy_high is not None and price <= buy_high:
+        signals.append({
+            "kind": "price_buy",
+            "direction": "到价低吸",
+            "signal": "到价低吸",
+            "detail": f"现价 {price:.2f} 触及低吸上限 {buy_high:.2f}",
+        })
+    elif buy_low is not None and price <= buy_low:
+        signals.append({
+            "kind": "price_buy",
+            "direction": "到价低吸",
+            "signal": "到价低吸",
+            "detail": f"现价 {price:.2f} 触及低吸参考价 {buy_low:.2f}",
+        })
+
+    if take_profit is not None and price >= take_profit:
+        signals.append({
+            "kind": "price_tp",
+            "direction": "到价止盈",
+            "signal": "到价止盈",
+            "detail": f"现价 {price:.2f} 达到止盈目标 {take_profit:.2f}",
+        })
+
+    if stop_loss is not None and price <= stop_loss:
+        signals.append({
+            "kind": "price_sl",
+            "direction": "触及止损",
+            "signal": "触及止损",
+            "detail": f"现价 {price:.2f} 跌破止损线 {stop_loss:.2f}，注意风控",
+        })
+
+    now_ts = time.time()
+    out: list[dict[str, Any]] = []
+    for s in signals:
+        ckey = f"{code}:{s['kind']}"
+        if now_ts - _ALERT_COOLDOWN.get(ckey, 0.0) < 600.0:
+            continue
+        _ALERT_COOLDOWN[ckey] = now_ts
+        out.append({
+            "code": code,
+            "name": q.get("name") or target.get("name") or code,
+            "price": price,
+            "pct": float(q.get("pct") or 0),
+            "vol_ratio": float(q.get("vol_ratio") or 0),
+            "turnover": float(q.get("turnover") or 0),
+            "sources": sources,
+            "time": datetime.now().strftime("%H:%M:%S"),
+            **s,
+        })
+    return out
+
+
+def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
+    global _MONITOR_LAST_SCAN, _MONITOR_POOL_ITEMS
+    pool = build_monitor_pool(force=force_pool)
+    quotes = fetch_batch_quotes([p["code"] for p in pool])
+    wl_map = {w["code"]: w for w in load_watchlist()}
+    merged_pool = []
+    new_alerts = []
+    for p in pool:
+        q = quotes.get(p["code"], {})
+        w_item = wl_map.get(p["code"], {})
+        item = {
+            "code": p["code"],
+            "name": q.get("name") or p["name"],
+            "sources": p["sources"],
+            "price": q.get("price", 0),
+            "pct": q.get("pct", 0),
+            "vol_ratio": q.get("vol_ratio", 0),
+            "turnover": q.get("turnover", 0),
+            "amount_yi": q.get("amount_yi", 0),
+        }
+        for key in ("buy_low", "buy_high", "take_profit", "stop_loss"):
+            if key in w_item:
+                item[key] = w_item[key]
+        merged_pool.append(item)
+        if q:
+            alerts = _detect_stock_anomaly(q, p["sources"])
+            if w_item:
+                alerts.extend(_check_price_target_alerts(q, w_item, p["sources"]))
+            new_alerts.extend(alerts)
+
+    with _MONITOR_LOCK:
+        _MONITOR_LAST_SCAN = datetime.now().strftime("%H:%M:%S")
+        _MONITOR_POOL_ITEMS = merged_pool
+        if new_alerts:
+            for a in new_alerts:
+                _MONITOR_ALERTS.insert(0, a)
+                dispatch_alert_notifications(a)
+            del _MONITOR_ALERTS[80:]
+
+    return {
+        "enabled": _MONITOR_ENABLED,
+        "last_scan": _MONITOR_LAST_SCAN,
+        "pool_count": len(merged_pool),
+        "new_alerts": len(new_alerts),
+    }
+
+
+def _monitor_loop() -> None:
+    while True:
+        time.sleep(_MONITOR_INTERVAL)
+        if not _MONITOR_ENABLED:
+            continue
+        try:
+            scan_monitor_once(force_pool=False)
+        except Exception:
+            pass
+
+
+class AppHandler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=WEB_DIR, **kwargs)
+
+    def log_message(self, format: str, *args) -> None:
+        pass
+
+    def _send_json(self, obj: Any, status: int = 200) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/status":
+            self._send_json({
+                "status": "ok",
+                "mode": "android-proxy",
+                "backend": "niucap-lite",
+            })
+            return
+
+        if parsed.path == "/proxy":
+            target = (qs.get("url") or [""])[0]
+            host = urllib.parse.urlparse(target).hostname or ""
+            if host not in ALLOWED_PROXY_HOSTS:
+                self._send_json({"error": "host not allowed"}, 403)
+                return
+            try:
+                body = http_get_text(target, "utf-8", timeout=12.0).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 502)
+            return
+
+        if parsed.path == "/api/market/overview":
+            date_str = (qs.get("date") or [datetime.now().strftime("%Y-%m-%d")])[0]
+            try:
+                self._send_json(get_market_overview(date_str))
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if parsed.path == "/api/sectors":
+            stype = (qs.get("type") or ["industry"])[0]
+            limit = int((qs.get("limit") or ["30"])[0])
+            try:
+                self._send_json(get_sectors(stype, min(limit, 80)))
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if parsed.path == "/api/news":
+            limit = int((qs.get("limit") or ["40"])[0])
+            try:
+                self._send_json(get_news(min(limit, 60)))
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if parsed.path == "/api/monitor/state":
+            with _MONITOR_LOCK:
+                if not _MONITOR_POOL_ITEMS:
+                    pass
+                pool_copy = list(_MONITOR_POOL_ITEMS)
+                alerts_copy = list(_MONITOR_ALERTS)
+                last_scan = _MONITOR_LAST_SCAN
+                enabled = _MONITOR_ENABLED
+            if not pool_copy:
+                scan_monitor_once(force_pool=False)
+                with _MONITOR_LOCK:
+                    pool_copy = list(_MONITOR_POOL_ITEMS)
+                    alerts_copy = list(_MONITOR_ALERTS)
+                    last_scan = _MONITOR_LAST_SCAN
+            self._send_json({
+                "enabled": enabled,
+                "interval": _MONITOR_INTERVAL,
+                "last_scan": last_scan,
+                "pool": pool_copy,
+                "alerts": alerts_copy,
+                "watchlist": load_watchlist(),
+                "notify": masked_notify_config(),
+            })
+            return
+
+        if parsed.path == "/api/watchlist":
+            self._send_json({"list": load_watchlist()})
+            return
+
+        if parsed.path == "/api/notify/config":
+            self._send_json(masked_notify_config())
+            return
+
+        if parsed.path == "/api/backtest":
+            code = (qs.get("code") or [""])[0].strip()
+            strategy = (qs.get("strategy") or ["ma_cross"])[0].strip() or "ma_cross"
+            short_risk = (qs.get("short_risk") or ["0"])[0].strip() in ("1", "true", "yes")
+            days_raw = (qs.get("days") or ["130"])[0]
+            try:
+                days = max(1, min(int(days_raw), 500))
+            except ValueError:
+                days = 130
+
+            norm_code = strategy_backtest._norm_code(code)
+            if not norm_code:
+                self._send_json({"error": "无效的股票代码"}, 400)
+                return
+            if strategy not in strategy_backtest.STRATEGIES:
+                self._send_json(
+                    {"error": f"不支持的策略: {strategy}，可选: {', '.join(strategy_backtest.STRATEGIES)}"},
+                    400,
+                )
+                return
+
+            try:
+                klines = strategy_backtest.fetch_kline(norm_code, days=days)
+            except Exception as e:
+                self._send_json({"error": f"获取K线失败: {e}"}, 502)
+                return
+            try:
+                result = strategy_backtest.run_backtest(
+                    klines, strategy_name=strategy, short_risk=short_risk
+                )
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+                return
+            result["code"] = norm_code
+            if len(klines) < strategy_backtest.MIN_BARS:
+                result["warning"] = (
+                    f"有效K线不足 {strategy_backtest.MIN_BARS} 根（当前 {len(klines)} 根），暂无回测交易"
+                )
+            self._send_json(result)
+            return
+
+        if parsed.path == "/api/recommendations":
+            date_str = (qs.get("date") or [datetime.now().strftime("%Y-%m-%d")])[0].strip()
+            force = (qs.get("force") or ["0"])[0].strip() in ("1", "true", "yes")
+            try:
+                self._send_json(recommender.get_recommendations(date_str, force=force))
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if parsed.path == "/api/signals/stats":
+            try:
+                max_eval = int((qs.get("max_eval") or ["40"])[0])
+            except ValueError:
+                max_eval = 40
+            max_eval = max(1, min(max_eval, 200))
+            try:
+                stats = signal_tracker.evaluate_history(
+                    strategy_backtest.fetch_kline, max_eval=max_eval
+                )
+                self._send_json(stats)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if parsed.path == "/":
+            self.path = "/index.html"
+        super().do_GET()
+
+    def do_POST(self) -> None:
+        global _MONITOR_ENABLED
+        parsed = urllib.parse.urlparse(self.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            payload = {}
+
+        if parsed.path == "/api/market/backfill":
+            try:
+                target_days = int(payload.get("target_days") or 15)
+            except (TypeError, ValueError):
+                target_days = 15
+            target_days = max(1, min(target_days, 30))
+            end_date = str(payload.get("date") or datetime.now().strftime("%Y-%m-%d")).strip()
+            try:
+                hist = phase_tracker.backfill_recent_history(
+                    fetch_zt_pool, classify_emotion, target_days=target_days, end_date=end_date
+                )
+                with _CACHE_LOCK:
+                    for k in [k for k in _CACHE if k.startswith("market:")]:
+                        del _CACHE[k]
+                self._send_json({"ok": True, "history_days": len(hist), "target_days": target_days})
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if parsed.path == "/api/advice":
+            try:
+                self._send_json(build_stock_advice(payload))
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if parsed.path == "/api/monitor/scan":
+            try:
+                res = scan_monitor_once(force_pool=bool(payload.get("force_pool")))
+                self._send_json(res)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if parsed.path == "/api/monitor/toggle":
+            if "enabled" in payload:
+                _MONITOR_ENABLED = bool(payload["enabled"])
+            else:
+                _MONITOR_ENABLED = not _MONITOR_ENABLED
+            self._send_json({"enabled": _MONITOR_ENABLED})
+            return
+
+        if parsed.path == "/api/watchlist/add":
+            code = _norm_code(payload.get("code", ""))
+            name = str(payload.get("name") or "").strip()
+            if not code:
+                self._send_json({"error": "无效的6位股票代码"}, 400)
+                return
+
+            targets: dict[str, float] = {}
+            buy_zone = payload.get("buy_zone")
+            if isinstance(buy_zone, (list, tuple)) and len(buy_zone) >= 2:
+                b_lo = _parse_opt_price(buy_zone[0])
+                b_hi = _parse_opt_price(buy_zone[1])
+                if b_lo is not None:
+                    targets["buy_low"] = b_lo
+                if b_hi is not None:
+                    targets["buy_high"] = b_hi
+            for key in ("buy_low", "buy_high", "take_profit", "stop_loss"):
+                val = _parse_opt_price(payload.get(key))
+                if val is not None:
+                    targets[key] = val
+
+            wl = load_watchlist()
+            existing = next((it for it in wl if it["code"] == code), None)
+            if existing is None:
+                if not name:
+                    q = fetch_batch_quotes([code]).get(code, {})
+                    name = q.get("name") or code
+                entry: dict[str, Any] = {"code": code, "name": name, **targets}
+                wl.insert(0, entry)
+                save_watchlist(wl)
+            elif targets or (name and existing.get("name") != name):
+                if name:
+                    existing["name"] = name
+                existing.update(targets)
+                save_watchlist(wl)
+
+            scan_monitor_once(force_pool=True)
+            self._send_json({"list": wl})
+            return
+
+        if parsed.path == "/api/watchlist/remove":
+            code = _norm_code(payload.get("code", ""))
+            wl = [it for it in load_watchlist() if it["code"] != code]
+            save_watchlist(wl)
+            scan_monitor_once(force_pool=True)
+            self._send_json({"list": wl})
+            return
+
+        if parsed.path == "/api/notify/config":
+            save_notify_config(payload)
+            self._send_json(masked_notify_config())
+            return
+
+        if parsed.path == "/api/monitor/test-notify":
+            cfg = load_notify_config()
+            channel = str(payload.get("channel") or "all")
+            results: dict[str, Any] = {}
+            if channel in ("all", "email"):
+                results["email"] = _send_email_sync(cfg, "[游资动向] 邮件告警测试", "这是一条来自大A游资动向监控系统的测试邮件。") or "ok"
+            if channel in ("all", "tg"):
+                results["tg"] = _send_tg_sync(cfg, "[游资动向] Telegram 告警测试：通道连通正常。") or "ok"
+            self._send_json(results)
+            return
+
+        self._send_json({"error": "not found"}, 404)
+
+
+def main() -> None:
+    port = get_port()
+    threading.Thread(target=_monitor_loop, daemon=True).start()
+    server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)
+    print(f"游资动向本地服务已启动: http://127.0.0.1:{port}/index.html")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n收到退出信号，正在停止服务...")
+    finally:
+        server.server_close()
+        print("服务已停止。")
+
+
+if __name__ == "__main__":
+    main()

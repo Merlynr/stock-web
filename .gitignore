@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+*.log
+
+# Local secrets & runtime state
+.env
+notify_config.json
+watchlist.json
+signal_history.json
+market_phase_history.json
