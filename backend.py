@@ -1271,14 +1271,17 @@ class AppHandler(SimpleHTTPRequestHandler):
             force = (qs.get("force") or ["0"])[0].strip() in ("1", "true", "yes")
             try:
                 recs = recommender.request_recommendations(date_str, force=force)
-                if not recs.get("list") and (recs.get("pending") or recs.get("refreshing") or recs.get("status") == "building"):
+                if not recs.get("list") and (recs.get("pending") or recs.get("refreshing") or recs.get("retry_after") or recs.get("status") == "building"):
                     if parsed.path == "/api/dataset/export":
                         self._send_json({"error": "数据集合正在后台生成中，请稍后再试"}, 503)
                     else:
                         self._send_json({
                             "status": "building",
-                            "pending": True,
+                            "pending": bool(recs.get("pending")),
+                            "stale": bool(recs.get("stale")),
                             "refreshing": bool(recs.get("refreshing")),
+                            "retry_after": int(recs.get("retry_after") or 0),
+                            "cache_ttl": recs.get("cache_ttl", 1800),
                             "date": date_str,
                             "records": [],
                             "count": 0,
@@ -1286,7 +1289,12 @@ class AppHandler(SimpleHTTPRequestHandler):
                     return
                 ds = dataset_builder.build_decision_dataset(recs)
                 ds["status"] = recs.get("status", "ready")
+                ds["pending"] = bool(recs.get("pending"))
+                ds["stale"] = bool(recs.get("stale"))
                 ds["refreshing"] = bool(recs.get("refreshing"))
+                ds["retry_after"] = int(recs.get("retry_after") or 0)
+                ds["generated_ts"] = recs.get("generated_ts", 0)
+                ds["cache_ttl"] = recs.get("cache_ttl", 1800)
                 if parsed.path == "/api/dataset/export":
                     fmt = (qs.get("format") or ["csv"])[0].strip().lower()
                     if fmt == "json":

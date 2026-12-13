@@ -2409,21 +2409,121 @@ var YYZ_TAG_LIST = [
             div.scrollTop = 0;
         }
 
+        var __datasetTimer = null;
+
         function loadDatasetTab(wrap, token) {
+            if (__datasetTimer) { clearTimeout(__datasetTimer); __datasetTimer = null; }
             var curGateFilter = "all";
             var latestDs = null;
             var selectedIdx = 0;
+            var requestPending = false;
+            var refreshBannerMsg = "";
 
-            function renderAll() {
-                if (!latestDs) return;
-                var mk = latestDs.market || {};
-                var gc = latestDs.gate_counts || {};
-                var recs = latestDs.records || [];
+            function clearDsTimer() {
+                if (__datasetTimer) { clearTimeout(__datasetTimer); __datasetTimer = null; }
+            }
+
+            function scheduleDs(delayMs) {
+                clearDsTimer();
+                __datasetTimer = setTimeout(function() {
+                    if (token === sourceToken && fs === 10) fetchDs(false);
+                }, Math.max(1000, delayMs));
+            }
+
+            function getFilteredRecords() {
+                var recs = (latestDs && latestDs.records) ? latestDs.records : [];
                 var filtered = [];
                 for (var i = 0; i < recs.length; i++) {
                     var g = (recs[i].pre_buy || {}).gate_status || "";
                     if (curGateFilter === "all" || g === curGateFilter) filtered.push(recs[i]);
                 }
+                return filtered;
+            }
+
+            function renderDetail(cur) {
+                var rightPane = document.getElementById('dsRightPane');
+                if (!rightPane) return;
+                if (!cur) {
+                    rightPane.innerHTML = '<div class="empty-detail">请选择左侧股票查看三阶段买卖计划</div>';
+                    return;
+                }
+                var cPre = cur.pre_buy || {};
+                var cIn = cur.in_buy || {};
+                var cPost = cur.post_buy || {};
+                var cBz = cIn.low_buy_zone || [0, 0];
+                var h = '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">' +
+                    '<div><b style="color:#ffd740;font-size:16px;">' + escapeHtml(cur.name) + ' (' + escapeHtml(cur.code) + ')</b> <span style="color:#e0e0e0;">现价 ' + cur.price + ' (' + (cur.pct >= 0 ? '+' : '') + cur.pct + '%)</span></div>' +
+                    '<div style="display:flex;gap:6px;">' +
+                        '<button class="sec-btn" id="btnDsWatch">盯盘此买卖点</button>' +
+                        '<button class="sec-btn" id="btnDsJump">明细/回测</button>' +
+                    '</div>' +
+                '</div>';
+
+                h += '<div class="advice-box" style="border-left-color:#ffd740;">' +
+                    '<div style="color:#ffd740;font-weight:bold;margin-bottom:4px;">一、买前评估（' + escapeHtml(cPre.gate_status || '') + '）</div>' +
+                    '<div style="color:#82b1ff;margin-bottom:4px;">主力性质：' + escapeHtml(cur.main_force_type || '') + '（' + escapeHtml(cur.main_force_desc || '') + '）</div>' +
+                    '<div style="color:#ce93d8;margin-bottom:6px;">筹码结构：' + escapeHtml(cur.chip_structure || '') + '（' + escapeHtml(cur.chip_desc || '') + '）</div>' +
+                    '<div style="display:flex;flex-wrap:wrap;gap:6px;">';
+                var chkList = cPre.checklist || [];
+                for (var ci = 0; ci < chkList.length; ci++) {
+                    var ck = chkList[ci];
+                    h += '<span class="news-tag ' + (ck.ok ? 'bull' : 'bear') + '">' + (ck.ok ? '✓ ' : '✗ ') + escapeHtml(ck.item + ':' + ck.text) + '</span>';
+                }
+                h += '</div></div>';
+
+                h += '<div class="advice-box" style="border-left-color:#ff5252;">' +
+                    '<div style="color:#ff5252;font-weight:bold;margin-bottom:4px;">二、买中执行目标</div>' +
+                    '<div>建议仓位：<b>' + (cIn.position_pct || 0) + '%</b> | 低吸参考区间：<b>' + cBz[0] + ' ~ ' + cBz[1] + '</b> | 放量突破确认价：<b>' + (cIn.breakout_price || '-') + '</b></div>' +
+                    '<div style="color:#e0e0e0;margin-top:4px;">介入条件：' + escapeHtml(cIn.entry_condition || '') + '</div>' +
+                '</div>';
+
+                h += '<div class="advice-box" style="border-left-color:#00e676;">' +
+                    '<div style="color:#00e676;font-weight:bold;margin-bottom:4px;">三、买后卖出与风控目标</div>' +
+                    '<div>止盈1（减仓）：<b style="color:#ff5252;">' + (cPost.tp1 || '-') + '</b> | 止盈2（延伸）：<b style="color:#ff5252;">' + (cPost.tp2 || '-') + '</b> | 硬止损：<b style="color:#00e676;">' + (cPost.stop_loss || '-') + '</b> | 时间止损：<b>' + (cPost.time_stop_days || 5) + '日</b></div>' +
+                    '<div style="color:#b0bec5;margin-top:4px;">移动止盈：' + escapeHtml(cPost.trailing_rule || '') + '</div>' +
+                '</div>';
+                rightPane.innerHTML = h;
+
+                var wBtn = document.getElementById('btnDsWatch');
+                if (wBtn) {
+                    wBtn.onclick = function() {
+                        $.ajax({
+                            type: "post", url: PROXY_BASE + "/api/watchlist/add",
+                            contentType: "application/json; charset=utf-8",
+                            data: JSON.stringify({
+                                code: cur.code, name: cur.name,
+                                buy_zone: cIn.low_buy_zone,
+                                take_profit: cPost.tp1,
+                                stop_loss: cPost.stop_loss
+                            }),
+                            dataType: "json",
+                            success: function() { showToast("已加入自选并开启买卖点盯盘"); }
+                        });
+                    };
+                }
+                var jBtn = document.getElementById('btnDsJump');
+                if (jBtn) {
+                    jBtn.onclick = function() { jumpToStockPage(cur.code); };
+                }
+            }
+
+            function renderStatusBanner() {
+                var b = document.getElementById('dsStatusBanner');
+                if (!b) return;
+                if (refreshBannerMsg) {
+                    b.style.display = 'block';
+                    b.textContent = refreshBannerMsg;
+                } else {
+                    b.style.display = 'none';
+                    b.textContent = '';
+                }
+            }
+
+            function renderAll() {
+                if (!latestDs) return;
+                var mk = latestDs.market || {};
+                var gc = latestDs.gate_counts || {};
+                var filtered = getFilteredRecords();
                 if (selectedIdx >= filtered.length) selectedIdx = 0;
 
                 var topBar = '<div class="sec-toolbar" style="flex-wrap:wrap;gap:8px;">' +
@@ -2439,9 +2539,10 @@ var YYZ_TAG_LIST = [
                         '<a class="sec-btn" style="text-decoration:none;" href="' + PROXY_BASE + '/api/dataset/export?format=csv&date=' + encodeURIComponent(latestDs.date || tt) + '">导出 CSV</a>' +
                         '<a class="sec-btn" style="text-decoration:none;" href="' + PROXY_BASE + '/api/dataset/export?format=json&date=' + encodeURIComponent(latestDs.date || tt) + '">导出 JSON</a>' +
                     '</div>' +
-                '</div>';
+                '</div>' +
+                '<div id="dsStatusBanner" role="status" style="display:none;background:#1a1608;color:#ffd740;font-size:12px;padding:5px 12px;border-bottom:1px solid #332b00;"></div>';
 
-                var leftHtml = '<div style="width:58%;border-right:1px solid #1f1f1f;overflow:auto;padding:6px 10px;">';
+                var leftHtml = '<div id="dsLeftPane" style="width:58%;border-right:1px solid #1f1f1f;overflow:auto;padding:6px 10px;">';
                 if (!filtered.length) {
                     leftHtml += '<div class="empty-detail">当前筛选条件下无标的</div>';
                 } else {
@@ -2470,50 +2571,11 @@ var YYZ_TAG_LIST = [
                 }
                 leftHtml += '</div>';
 
-                var rightHtml = '<div style="width:42%;overflow:auto;padding:12px 14px;">';
-                var cur = filtered[selectedIdx];
-                if (cur) {
-                    var cPre = cur.pre_buy || {};
-                    var cIn = cur.in_buy || {};
-                    var cPost = cur.post_buy || {};
-                    var cBz = cIn.low_buy_zone || [0, 0];
-                    rightHtml += '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">' +
-                        '<div><b style="color:#ffd740;font-size:16px;">' + escapeHtml(cur.name) + ' (' + escapeHtml(cur.code) + ')</b> <span style="color:#e0e0e0;">现价 ' + cur.price + ' (' + (cur.pct >= 0 ? '+' : '') + cur.pct + '%)</span></div>' +
-                        '<div style="display:flex;gap:6px;">' +
-                            '<button class="sec-btn" id="btnDsWatch">盯盘此买卖点</button>' +
-                            '<button class="sec-btn" id="btnDsJump">明细/回测</button>' +
-                        '</div>' +
-                    '</div>';
+                var rightShell = '<div id="dsRightPane" style="width:42%;overflow:auto;padding:12px 14px;"></div>';
+                wrap.innerHTML = topBar + '<div style="flex:1;display:flex;min-height:0;overflow:hidden;">' + leftHtml + rightShell + '</div>';
 
-                    rightHtml += '<div class="advice-box" style="border-left-color:#ffd740;">' +
-                        '<div style="color:#ffd740;font-weight:bold;margin-bottom:4px;">一、买前评估（' + escapeHtml(cPre.gate_status || '') + '）</div>' +
-                        '<div style="color:#82b1ff;margin-bottom:4px;">主力性质：' + escapeHtml(cur.main_force_type || '') + '（' + escapeHtml(cur.main_force_desc || '') + '）</div>' +
-                        '<div style="color:#ce93d8;margin-bottom:6px;">筹码结构：' + escapeHtml(cur.chip_structure || '') + '（' + escapeHtml(cur.chip_desc || '') + '）</div>' +
-                        '<div style="display:flex;flex-wrap:wrap;gap:6px;">';
-                    var chkList = cPre.checklist || [];
-                    for (var ci = 0; ci < chkList.length; ci++) {
-                        var ck = chkList[ci];
-                        rightHtml += '<span class="news-tag ' + (ck.ok ? 'bull' : 'bear') + '">' + (ck.ok ? '✓ ' : '✗ ') + escapeHtml(ck.item + ':' + ck.text) + '</span>';
-                    }
-                    rightHtml += '</div></div>';
-
-                    rightHtml += '<div class="advice-box" style="border-left-color:#ff5252;">' +
-                        '<div style="color:#ff5252;font-weight:bold;margin-bottom:4px;">二、买中执行目标</div>' +
-                        '<div>建议仓位：<b>' + (cIn.position_pct || 0) + '%</b> | 低吸参考区间：<b>' + cBz[0] + ' ~ ' + cBz[1] + '</b> | 放量突破确认价：<b>' + (cIn.breakout_price || '-') + '</b></div>' +
-                        '<div style="color:#e0e0e0;margin-top:4px;">介入条件：' + escapeHtml(cIn.entry_condition || '') + '</div>' +
-                    '</div>';
-
-                    rightHtml += '<div class="advice-box" style="border-left-color:#00e676;">' +
-                        '<div style="color:#00e676;font-weight:bold;margin-bottom:4px;">三、买后卖出与风控目标</div>' +
-                        '<div>止盈1（减仓）：<b style="color:#ff5252;">' + (cPost.tp1 || '-') + '</b> | 止盈2（延伸）：<b style="color:#ff5252;">' + (cPost.tp2 || '-') + '</b> | 硬止损：<b style="color:#00e676;">' + (cPost.stop_loss || '-') + '</b> | 时间止损：<b>' + (cPost.time_stop_days || 5) + '日</b></div>' +
-                        '<div style="color:#b0bec5;margin-top:4px;">移动止盈：' + escapeHtml(cPost.trailing_rule || '') + '</div>' +
-                    '</div>';
-                } else {
-                    rightHtml += '<div class="empty-detail">请选择左侧股票查看三阶段买卖计划</div>';
-                }
-                rightHtml += '</div>';
-
-                wrap.innerHTML = topBar + '<div style="flex:1;display:flex;min-height:0;overflow:hidden;">' + leftHtml + rightHtml + '</div>';
+                renderStatusBanner();
+                renderDetail(filtered[selectedIdx]);
 
                 var gBtns = wrap.querySelectorAll('button[data-gf]');
                 for (var gi = 0; gi < gBtns.length; gi++) {
@@ -2521,54 +2583,65 @@ var YYZ_TAG_LIST = [
                 }
                 var rows = wrap.querySelectorAll('tr.ds-row');
                 for (var ri = 0; ri < rows.length; ri++) {
-                    rows[ri].onclick = function() { selectedIdx = parseInt(this.getAttribute('data-idx'), 10) || 0; renderAll(); };
+                    rows[ri].onclick = function() {
+                        var nextIdx = parseInt(this.getAttribute('data-idx'), 10) || 0;
+                        selectedIdx = nextIdx;
+                        for (var k = 0; k < rows.length; k++) {
+                            rows[k].style.background = (k === nextIdx) ? '#1e2633' : '';
+                        }
+                        renderDetail(filtered[nextIdx]);
+                    };
                 }
                 var refBtn = document.getElementById('btnDsRefresh');
                 if (refBtn) refBtn.onclick = function() { fetchDs(true); };
-                var wBtn = document.getElementById('btnDsWatch');
-                if (wBtn && cur) {
-                    wBtn.onclick = function() {
-                        var cIn2 = cur.in_buy || {};
-                        var cPost2 = cur.post_buy || {};
-                        $.ajax({
-                            type: "post", url: PROXY_BASE + "/api/watchlist/add",
-                            contentType: "application/json; charset=utf-8",
-                            data: JSON.stringify({
-                                code: cur.code, name: cur.name,
-                                buy_zone: cIn2.low_buy_zone,
-                                take_profit: cPost2.tp1,
-                                stop_loss: cPost2.stop_loss
-                            }),
-                            dataType: "json",
-                            success: function() { showToast("已加入自选并开启买卖点盯盘"); }
-                        });
-                    };
-                }
-                var jBtn = document.getElementById('btnDsJump');
-                if (jBtn && cur) {
-                    jBtn.onclick = function() { jumpToStockPage(cur.code); };
-                }
             }
 
             function fetchDs(force) {
+                if (requestPending && !force) return;
+                clearDsTimer();
+                requestPending = true;
                 $.ajax({
                     type: "get",
                     url: PROXY_BASE + "/api/dataset?date=" + encodeURIComponent(tt) + "&force=" + (force ? "1" : "0"),
                     dataType: "json",
                     timeout: 30000,
                     success: function(data) {
-                        if (token !== sourceToken) return;
-                        if (data && (data.pending || data.status === "building") && (!data.records || !data.records.length)) {
-                            wrap.innerHTML = "<p style='color:#ffd740;padding:12px;'>后台正在并发计算候选标的与三阶段目标，稍后自动刷新…</p>";
-                            setTimeout(function() { if (token === sourceToken) fetchDs(false); }, 1800);
-                            return;
+                        if (token !== sourceToken || fs !== 10) return;
+                        requestPending = false;
+                        data = data || {};
+                        var refreshMessage = data.retry_after
+                            ? "后台暂未取得最新推荐，约 " + data.retry_after + " 秒后再试。"
+                            : "正在后台生成最新决策数据…";
+                        if (data.pending || data.status === "building") {
+                            if (!data.records || !data.records.length) {
+                                wrap.innerHTML = "<p role='status' style='color:#ffd740;padding:12px;'>" + escapeHtml(refreshMessage) + "</p>";
+                                scheduleDs(data.retry_after ? data.retry_after * 1000 : 3000);
+                                return;
+                            }
                         }
                         latestDs = data;
+                        if (data.refreshing || data.retry_after || data.stale) {
+                            refreshBannerMsg = refreshMessage + " 当前显示上次结果" + (data.updated_at ? "（" + data.updated_at + "）" : "") + "。";
+                            scheduleDs(data.retry_after ? data.retry_after * 1000 : 5000);
+                        } else {
+                            refreshBannerMsg = "";
+                            var ttlMs = (Number(data.cache_ttl) || 1800) * 1000;
+                            var remaining = Number(data.generated_ts) * 1000 + ttlMs - Date.now();
+                            if (remaining > 0 && remaining < 3600000) {
+                                scheduleDs(remaining + 2000);
+                            }
+                        }
                         renderAll();
                     },
                     error: function() {
-                        if (token !== sourceToken) return;
-                        wrap.innerHTML = "<div class='empty-detail'>加载决策数据集失败，请确认已启动 python backend.py</div>";
+                        if (token !== sourceToken || fs !== 10) return;
+                        requestPending = false;
+                        if (latestDs) {
+                            refreshBannerMsg = "刷新失败，当前继续显示上次缓存结果。";
+                            renderStatusBanner();
+                        } else {
+                            wrap.innerHTML = "<div class='empty-detail'>加载决策数据集失败，请确认已启动 python backend.py</div>";
+                        }
                     }
                 });
             }
