@@ -1,6 +1,9 @@
 import unittest
 
-import win_monitor_widget as wmw
+try:
+    from desktop_widget import win_monitor_widget as wmw
+except ImportError:
+    import win_monitor_widget as wmw
 
 
 class TestWinMonitorWidget(unittest.TestCase):
