@@ -25,7 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1075,13 +1075,32 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
     }
 
 
+_CST = timezone(timedelta(hours=8))
+
+
+def is_trading_session(now: datetime | None = None) -> bool:
+    """判断当前是否处于 A 股盘中交易时段（北京时间周一至周五 09:15-11:30、13:00-15:00）。"""
+    dt = datetime.now(_CST) if now is None else (now.astimezone(_CST) if now.tzinfo else now)
+    if dt.weekday() >= 5:
+        return False
+    mins = dt.hour * 60 + dt.minute
+    return (9 * 60 + 15 <= mins <= 11 * 60 + 30) or (13 * 60 <= mins <= 15 * 60)
+
+
+def _run_monitor_cycle(now: datetime | None = None) -> bool:
+    """仅在自动监控开启且处于盘中交易时段时执行一次后台轮询扫描。"""
+    if not (_MONITOR_ENABLED and is_trading_session(now)):
+        return False
+    scan_monitor_once(force_pool=False)
+    return True
+
+
 def _monitor_loop() -> None:
     while True:
-        if _MONITOR_ENABLED:
-            try:
-                scan_monitor_once(force_pool=False)
-            except Exception:
-                pass
+        try:
+            _run_monitor_cycle()
+        except Exception:
+            pass
         time.sleep(_MONITOR_INTERVAL)
 
 
@@ -1202,6 +1221,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 enabled = _MONITOR_ENABLED
             self._send_json({
                 "enabled": enabled,
+                "trading_session": is_trading_session(),
                 "interval": _MONITOR_INTERVAL,
                 "last_scan": last_scan,
                 "pool": pool_copy,

@@ -3284,8 +3284,16 @@ var YYZ_TAG_LIST = [
                         latestState = st;
                         var tgBtn = document.getElementById("btnMonToggle");
                         if (tgBtn) {
-                            tgBtn.textContent = st.enabled ? "自动监控：运行中" : "自动监控：已暂停";
-                            tgBtn.className = "sec-btn" + (st.enabled ? " active" : "");
+                            if (!st.enabled) {
+                                tgBtn.textContent = "自动监控：已暂停";
+                                tgBtn.className = "sec-btn";
+                            } else if (st.trading_session === false) {
+                                tgBtn.textContent = "自动监控：休市中（仅手动扫描）";
+                                tgBtn.className = "sec-btn";
+                            } else {
+                                tgBtn.textContent = "自动监控：运行中";
+                                tgBtn.className = "sec-btn active";
+                            }
                         }
                         if (!document.getElementById("notifyCfgPanel").dataset.loaded) {
                             fillNotifyForm(st.notify);
@@ -3406,7 +3414,24 @@ var YYZ_TAG_LIST = [
                 $.ajax({ type: "post", url: PROXY_BASE + "/api/monitor/toggle", contentType: "application/json", data: "{}", dataType: "json", success: fetchState });
             };
             document.getElementById("btnMonScan").onclick = function() {
-                $.ajax({ type: "post", url: PROXY_BASE + "/api/monitor/scan", contentType: "application/json", data: JSON.stringify({ force_pool: true }), dataType: "json", success: fetchState });
+                var btn = this;
+                btn.disabled = true;
+                btn.textContent = "扫描中…";
+                $.ajax({
+                    type: "post", url: PROXY_BASE + "/api/monitor/scan",
+                    contentType: "application/json", data: JSON.stringify({ force_pool: true }), dataType: "json",
+                    success: function(res) {
+                        btn.disabled = false;
+                        btn.textContent = "立即扫描";
+                        fetchState();
+                        showToast("手动扫描已完成（监控池 " + ((res && res.pool_count) || 0) + " 只）");
+                    },
+                    error: function() {
+                        btn.disabled = false;
+                        btn.textContent = "立即扫描";
+                        showToast("手动扫描失败，请检查网络或服务状态");
+                    }
+                });
             };
             document.getElementById("btnDeskNotify").onclick = function() {
                 if (!window.Notification) { showToast("当前浏览器不支持桌面通知"); return; }
