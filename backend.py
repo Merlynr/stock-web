@@ -1209,10 +1209,12 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
         new_alerts.extend(pos_alerts)
 
     with _MONITOR_LOCK:
-        _MONITOR_LAST_SCAN = datetime.now().strftime("%H:%M:%S")
+        _MONITOR_LAST_SCAN = datetime.now(_CST).strftime("%H:%M:%S")
+        cache_set("monitor:pet_scan", {"ts": time.time(), "positions": enriched_positions})
         _MONITOR_POOL_ITEMS = merged_pool
         if new_alerts:
             for a in new_alerts:
+                a["event_ts"] = time.time()
                 _MONITOR_ALERTS.insert(0, a)
                 dispatch_alert_notifications(a)
             del _MONITOR_ALERTS[80:]
@@ -1364,13 +1366,14 @@ def notify_new_admitted_records(ds: dict[str, Any], date_str: str = "") -> list[
             added_codes.append(code)
             pre = rec.get("pre_buy") or {}
             in_buy = rec.get("in_buy") or {}
-            post_sell = rec.get("post_sell") or {}
+            post_sell = rec.get("post_buy") or rec.get("post_sell") or {}
+            zone = in_buy.get("low_buy_zone") or [in_buy.get("buy_low", "-"), in_buy.get("buy_high", "-")]
             score = rec.get("score", 0)
             price = float(rec.get("price") or 0)
             pct = float(rec.get("pct") or 0)
             detail = (
-                f"{pre.get('main_force_type', '-')}/{pre.get('chip_structure', '-')}；"
-                f"买入区 {in_buy.get('buy_low', '-')}~{in_buy.get('buy_high', '-')}，"
+                f"{rec.get('main_force_type', pre.get('main_force_type', '-'))}/{rec.get('chip_structure', pre.get('chip_structure', '-'))}；"
+                f"买入区 {zone[0]}~{zone[-1]}，"
                 f"止盈1 {post_sell.get('tp1', '-')}，止损 {post_sell.get('stop_loss', '-')}"
             )
             new_alerts.append({
@@ -1402,6 +1405,7 @@ def notify_new_admitted_records(ds: dict[str, Any], date_str: str = "") -> list[
     if new_alerts:
         with _MONITOR_LOCK:
             for a in new_alerts:
+                a["event_ts"] = time.time()
                 _MONITOR_ALERTS.insert(0, a)
                 dispatch_alert_notifications(a)
             del _MONITOR_ALERTS[80:]
@@ -1418,16 +1422,21 @@ def _run_monitor_cycle(now: datetime | None = None) -> bool:
     if now_ts - _LAST_ADMITTED_CHECK_TS >= 600.0:
         _LAST_ADMITTED_CHECK_TS = now_ts
         try:
-            recs = recommender.get_recommendations(allow_stale=True)
-            if recs.get("status") != "building" and recs.get("items"):
+            recs = recommender.request_recommendations(datetime.now(_CST).date().isoformat())
+            if not recs.get("stale") and recs.get("list"):
                 ds = dataset_builder.build_decision_dataset(recs)
                 notify_new_admitted_records(ds, recs.get("date", ""))
         except Exception:
-            pass
+            logging.exception("后台准入提醒生成失败")
     return True
 
 
 def _monitor_loop() -> None:
+    if _MONITOR_ENABLED and not _MONITOR_LAST_SCAN:
+        try:
+            scan_monitor_once(force_pool=True)
+        except Exception:
+            pass
     while True:
         try:
             _run_monitor_cycle()
@@ -1556,6 +1565,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 alerts_copy = list(_MONITOR_ALERTS)
                 last_scan = _MONITOR_LAST_SCAN
                 enabled = _MONITOR_ENABLED
+                pet_scan = cache_get("monitor:pet_scan", float("inf")) if qs.get("pet") == ["1"] else None
             mkt = get_market_status()
             self._send_json({
                 "enabled": enabled,
@@ -1564,6 +1574,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 "market_status": mkt["reason"],
                 "interval": _MONITOR_INTERVAL,
                 "last_scan": last_scan,
+                **({"pet_scan": pet_scan} if pet_scan else {}),
                 "pool": pool_copy,
                 "alerts": alerts_copy,
                 "sector_snapshots": (cache_get("monitor:pool_data", float("inf")) or {}).get("sector_snapshots", {}),
@@ -1579,7 +1590,7 @@ class AppHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/positions":
             pos_list = positions_manager.load_positions()
             quotes = fetch_batch_quotes([p["code"] for p in pos_list]) if pos_list else {}
-            enriched, _ = positions_manager.evaluate_positions(quotes, _ALERT_COOLDOWN)
+            enriched, _ = positions_manager.evaluate_positions(quotes, {}, change_state={})
             self._send_json({"list": enriched, "reviews": positions_manager.load_trade_reviews(20)})
             return
 
@@ -1836,7 +1847,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 items = positions_manager.upsert_position(payload)
                 scan_monitor_once(force_pool=True)
                 quotes = fetch_batch_quotes([p["code"] for p in items])
-                enriched, _ = positions_manager.evaluate_positions(quotes, _ALERT_COOLDOWN)
+                enriched, _ = positions_manager.evaluate_positions(quotes, {}, change_state={})
                 self._send_json({"list": enriched})
             except ValueError as e:
                 self._send_json({"error": str(e)}, 400)

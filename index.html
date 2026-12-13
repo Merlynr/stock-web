@@ -3145,9 +3145,12 @@ var YYZ_TAG_LIST = [
                         escapeHtml(snapshotNotes.join("　")) + '</div>'
                     : "";
                 if (!list.length) {
-                    var emptyMessage = !latestState.last_scan && latestState.enabled
-                        ? "后台正在准备首次扫描…"
-                        : "当前筛选条件下暂无监控标的";
+                    var emptyMessage = "当前筛选条件下暂无监控标的";
+                    if (!latestState.last_scan && latestState.enabled) {
+                        emptyMessage = latestState.trading_session === false
+                            ? "当前为休市时段（未自动轮询），可点击右侧「立即扫描」手动获取最新数据"
+                            : "后台正在准备首次扫描…";
+                    }
                     body.innerHTML = snapshotHtml + "<div class='empty-detail'>" + emptyMessage + "</div>";
                     return;
                 }
