@@ -12,3 +12,4 @@ signal_history.json
 market_phase_history.json
 sector_cache/
 recommendation_snapshot.json
+cn_holidays_cache.json

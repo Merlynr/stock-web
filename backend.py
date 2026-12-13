@@ -1076,15 +1076,110 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
 
 
 _CST = timezone(timedelta(hours=8))
+_HOLIDAY_CACHE_PATH = os.path.join(WEB_DIR, "cn_holidays_cache.json")
+_HOLIDAY_LOCK = threading.Lock()
+_BUILTIN_CN_HOLIDAYS: dict[int, set[str]] = {
+    2025: {
+        "2025-01-01", "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31",
+        "2025-02-03", "2025-02-04", "2025-04-04", "2025-05-01", "2025-05-02",
+        "2025-05-05", "2025-06-02", "2025-10-01", "2025-10-02", "2025-10-03",
+        "2025-10-06", "2025-10-07", "2025-10-08",
+    },
+    2026: {
+        "2026-01-01", "2026-01-02",
+        "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
+        "2026-04-06",
+        "2026-05-01", "2026-05-04", "2026-05-05",
+        "2026-06-19",
+        "2026-09-25",
+        "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+    },
+}
+
+
+def _fetch_remote_cn_holidays(year: int) -> set[str]:
+    """从公益节假日接口按年拉取法定节假日（失败时返回空集合，不影响主流程）。"""
+    url = f"https://timor.tech/api/holiday/year/{year}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    if not isinstance(data, dict) or data.get("code") != 0:
+        return set()
+    holiday_map = data.get("holiday") or {}
+    out: set[str] = set()
+    for _, info in holiday_map.items():
+        if isinstance(info, dict) and info.get("holiday") is True and info.get("date"):
+            out.add(str(info["date"])[:10])
+    return out
+
+
+def get_cn_holidays(year: int) -> set[str]:
+    """获取指定年份的中国法定节假日休市日期集合（内置日历 + 本地缓存 + 远程按年同步）。"""
+    mem_key = f"cn_holidays:{year}"
+    cached = cache_get(mem_key, 86400)
+    if cached is not None:
+        return set(cached)
+
+    base = set(_BUILTIN_CN_HOLIDAYS.get(year, set()))
+    with _HOLIDAY_LOCK:
+        file_data: dict[str, list[str]] = {}
+        if os.path.exists(_HOLIDAY_CACHE_PATH):
+            try:
+                with open(_HOLIDAY_CACHE_PATH, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    file_data = loaded
+            except Exception:
+                file_data = {}
+
+        year_key = str(year)
+        if year_key in file_data and isinstance(file_data[year_key], list):
+            merged = base | {str(d)[:10] for d in file_data[year_key] if d}
+            cache_set(mem_key, sorted(merged))
+            return merged
+
+        remote: set[str] = set()
+        try:
+            remote = _fetch_remote_cn_holidays(year)
+        except Exception:
+            remote = set()
+
+        merged = base | remote
+        if remote:
+            file_data[year_key] = sorted(merged)
+            try:
+                with open(_HOLIDAY_CACHE_PATH, "w", encoding="utf-8") as f:
+                    json.dump(file_data, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+        cache_set(mem_key, sorted(merged))
+        return merged
+
+
+def is_cn_market_holiday(dt: datetime) -> bool:
+    """判断北京时间日期是否命中 A 股法定节假日休市日。"""
+    return dt.strftime("%Y-%m-%d") in get_cn_holidays(dt.year)
+
+
+def get_market_status(now: datetime | None = None) -> dict[str, object]:
+    """返回当前 A 股市场状态：盘中 / 节假日休市 / 周末休市 / 非交易时段。"""
+    dt = datetime.now(_CST) if now is None else (now.astimezone(_CST) if now.tzinfo else now)
+    if is_cn_market_holiday(dt):
+        return {"trading_session": False, "holiday_closed": True, "reason": "节假日休市"}
+    if dt.weekday() >= 5:
+        return {"trading_session": False, "holiday_closed": False, "reason": "周末休市"}
+    mins = dt.hour * 60 + dt.minute
+    in_session = (9 * 60 + 15 <= mins <= 11 * 60 + 30) or (13 * 60 <= mins <= 15 * 60)
+    return {
+        "trading_session": in_session,
+        "holiday_closed": False,
+        "reason": "盘中" if in_session else "非交易时段",
+    }
 
 
 def is_trading_session(now: datetime | None = None) -> bool:
-    """判断当前是否处于 A 股盘中交易时段（北京时间周一至周五 09:15-11:30、13:00-15:00）。"""
-    dt = datetime.now(_CST) if now is None else (now.astimezone(_CST) if now.tzinfo else now)
-    if dt.weekday() >= 5:
-        return False
-    mins = dt.hour * 60 + dt.minute
-    return (9 * 60 + 15 <= mins <= 11 * 60 + 30) or (13 * 60 <= mins <= 15 * 60)
+    """判断当前是否处于 A 股盘中交易时段（含周末与法定节假日休市过滤）。"""
+    return bool(get_market_status(now)["trading_session"])
 
 
 def _run_monitor_cycle(now: datetime | None = None) -> bool:
@@ -1219,9 +1314,12 @@ class AppHandler(SimpleHTTPRequestHandler):
                 alerts_copy = list(_MONITOR_ALERTS)
                 last_scan = _MONITOR_LAST_SCAN
                 enabled = _MONITOR_ENABLED
+            mkt = get_market_status()
             self._send_json({
                 "enabled": enabled,
-                "trading_session": is_trading_session(),
+                "trading_session": mkt["trading_session"],
+                "holiday_closed": mkt["holiday_closed"],
+                "market_status": mkt["reason"],
                 "interval": _MONITOR_INTERVAL,
                 "last_scan": last_scan,
                 "pool": pool_copy,

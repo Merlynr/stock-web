@@ -3287,6 +3287,9 @@ var YYZ_TAG_LIST = [
                             if (!st.enabled) {
                                 tgBtn.textContent = "自动监控：已暂停";
                                 tgBtn.className = "sec-btn";
+                            } else if (st.holiday_closed) {
+                                tgBtn.textContent = "自动监控：节假日休市中（仅手动扫描）";
+                                tgBtn.className = "sec-btn";
                             } else if (st.trading_session === false) {
                                 tgBtn.textContent = "自动监控：休市中（仅手动扫描）";
                                 tgBtn.className = "sec-btn";
