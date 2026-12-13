@@ -7,6 +7,7 @@ __pycache__/
 .env
 notify_config.json
 watchlist.json
+positions.json
 signal_history.json
 market_phase_history.json
 sector_cache/

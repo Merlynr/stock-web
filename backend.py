@@ -39,6 +39,7 @@ if __name__ == "__main__":
 
 import dataset_builder
 import phase_tracker
+import positions_manager
 import recommender
 import sector_snapshots
 import signal_tracker
@@ -763,9 +764,11 @@ def build_monitor_pool(force: bool = False) -> list[dict[str, Any]]:
         if source not in pool_map[c]["sources"]:
             pool_map[c]["sources"].append(source)
 
-    # 1. 自选股
+    # 1. 自选股与真实持仓
     for w in load_watchlist():
         add_stock(w["code"], w.get("name", ""), "自选")
+    for pos in positions_manager.load_positions():
+        add_stock(pos["code"], pos.get("name", ""), "我的持仓")
 
     # 2. 近期龙虎榜前 25 只
     try:
@@ -1044,6 +1047,10 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
                 alerts.extend(_check_price_target_alerts(q, w_item, p["sources"]))
             new_alerts.extend(alerts)
 
+    enriched_positions, pos_alerts = positions_manager.evaluate_positions(quotes, _ALERT_COOLDOWN)
+    if pos_alerts:
+        new_alerts.extend(pos_alerts)
+
     with _MONITOR_LOCK:
         _MONITOR_LAST_SCAN = datetime.now().strftime("%H:%M:%S")
         _MONITOR_POOL_ITEMS = merged_pool
@@ -1200,6 +1207,13 @@ class AppHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/watchlist":
             self._send_json({"list": load_watchlist()})
+            return
+
+        if parsed.path == "/api/positions":
+            pos_list = positions_manager.load_positions()
+            quotes = fetch_batch_quotes([p["code"] for p in pos_list]) if pos_list else {}
+            enriched, _ = positions_manager.evaluate_positions(quotes, _ALERT_COOLDOWN)
+            self._send_json({"list": enriched})
             return
 
         if parsed.path == "/api/notify/config":
@@ -1438,6 +1452,31 @@ class AppHandler(SimpleHTTPRequestHandler):
             save_watchlist(wl)
             scan_monitor_once(force_pool=True)
             self._send_json({"list": wl})
+            return
+
+        if parsed.path == "/api/positions/upsert":
+            try:
+                code = _norm_code(payload.get("code", ""))
+                if code and not payload.get("name"):
+                    q = fetch_batch_quotes([code]).get(code, {})
+                    if q.get("name"):
+                        payload["name"] = q["name"]
+                items = positions_manager.upsert_position(payload)
+                scan_monitor_once(force_pool=True)
+                quotes = fetch_batch_quotes([p["code"] for p in items])
+                enriched, _ = positions_manager.evaluate_positions(quotes, _ALERT_COOLDOWN)
+                self._send_json({"list": enriched})
+            except ValueError as e:
+                self._send_json({"error": str(e)}, 400)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if parsed.path == "/api/positions/remove":
+            code = _norm_code(payload.get("code", ""))
+            items = positions_manager.remove_position(code)
+            scan_monitor_once(force_pool=True)
+            self._send_json({"list": items})
             return
 
         if parsed.path == "/api/notify/config":

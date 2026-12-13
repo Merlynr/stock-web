@@ -2455,8 +2455,21 @@ var YYZ_TAG_LIST = [
                     '<div><b style="color:#ffd740;font-size:16px;">' + escapeHtml(cur.name) + ' (' + escapeHtml(cur.code) + ')</b> <span style="color:#e0e0e0;">现价 ' + cur.price + ' (' + (cur.pct >= 0 ? '+' : '') + cur.pct + '%)</span></div>' +
                     '<div style="display:flex;gap:6px;">' +
                         '<button class="sec-btn" id="btnDsWatch">盯盘此买卖点</button>' +
+                        '<button class="sec-btn" id="btnDsPos">录入我的持仓</button>' +
                         '<button class="sec-btn" id="btnDsJump">明细/回测</button>' +
                     '</div>' +
+                '</div>' +
+                '<div id="dsPosForm" style="display:none;background:#0d1117;border:1px solid #263238;padding:8px 10px;margin-bottom:10px;font-size:12px;">' +
+                    '<div style="color:#ffd740;font-weight:bold;margin-bottom:6px;">录入实盘持仓（加入后将开启 止盈1/止盈2/移动止盈/时间止损 监控）</div>' +
+                    '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:6px;">' +
+                        '<label>买入价<br><input id="dsPosBuyPx" type="number" step="0.001" value="' + (cur.price || 0) + '" style="width:100%;background:#151515;color:#fff;border:1px solid #333;padding:3px;" /></label>' +
+                        '<label>买入日期<br><input id="dsPosBuyDate" type="text" value="' + escapeHtml(tt) + '" style="width:100%;background:#151515;color:#fff;border:1px solid #333;padding:3px;" /></label>' +
+                        '<label>股数<br><input id="dsPosShares" type="number" step="100" value="100" style="width:100%;background:#151515;color:#fff;border:1px solid #333;padding:3px;" /></label>' +
+                        '<label>止盈1<br><input id="dsPosTp1" type="number" step="0.01" value="' + (cPost.tp1 || 0) + '" style="width:100%;background:#151515;color:#fff;border:1px solid #333;padding:3px;" /></label>' +
+                        '<label>止盈2<br><input id="dsPosTp2" type="number" step="0.01" value="' + (cPost.tp2 || 0) + '" style="width:100%;background:#151515;color:#fff;border:1px solid #333;padding:3px;" /></label>' +
+                        '<label>硬止损<br><input id="dsPosSl" type="number" step="0.01" value="' + (cPost.stop_loss || 0) + '" style="width:100%;background:#151515;color:#fff;border:1px solid #333;padding:3px;" /></label>' +
+                    '</div>' +
+                    '<button class="sec-btn active" id="btnDsPosSave">确认建仓并监控</button>' +
                 '</div>';
 
                 h += '<div class="advice-box" style="border-left-color:#ffd740;">' +
@@ -2504,6 +2517,41 @@ var YYZ_TAG_LIST = [
                 var jBtn = document.getElementById('btnDsJump');
                 if (jBtn) {
                     jBtn.onclick = function() { jumpToStockPage(cur.code); };
+                }
+                var pBtn = document.getElementById('btnDsPos');
+                if (pBtn) {
+                    pBtn.onclick = function() {
+                        var f = document.getElementById('dsPosForm');
+                        if (f) f.style.display = (f.style.display === 'none') ? 'block' : 'none';
+                    };
+                }
+                var psBtn = document.getElementById('btnDsPosSave');
+                if (psBtn) {
+                    psBtn.onclick = function() {
+                        $.ajax({
+                            type: "post", url: PROXY_BASE + "/api/positions/upsert",
+                            contentType: "application/json; charset=utf-8",
+                            data: JSON.stringify({
+                                code: cur.code,
+                                name: cur.name,
+                                buy_price: parseFloat(document.getElementById('dsPosBuyPx').value),
+                                buy_date: document.getElementById('dsPosBuyDate').value.trim(),
+                                shares: parseInt(document.getElementById('dsPosShares').value, 10) || 100,
+                                tp1: parseFloat(document.getElementById('dsPosTp1').value),
+                                tp2: parseFloat(document.getElementById('dsPosTp2').value),
+                                stop_loss: parseFloat(document.getElementById('dsPosSl').value)
+                            }),
+                            dataType: "json",
+                            success: function() {
+                                var f = document.getElementById('dsPosForm');
+                                if (f) f.style.display = 'none';
+                                showToast("已录入我的持仓并开启四重卖出监控");
+                            },
+                            error: function(xhr) {
+                                showToast("保存失败：" + ((xhr.responseJSON && xhr.responseJSON.error) || "请检查输入"));
+                            }
+                        });
+                    };
                 }
             }
 
@@ -2899,17 +2947,44 @@ var YYZ_TAG_LIST = [
             if (__monitorTimer) { clearInterval(__monitorTimer); __monitorTimer = null; }
             var curSourceFilter = "all";
             var latestState = null;
+            var leftMode = "pool"; // "pool" | "positions"
+            var positionsList = [];
 
             leftPool.innerHTML =
                 '<div class="sec-toolbar" style="flex-wrap:wrap;">' +
-                    '<input id="wlInput" type="text" placeholder="输入6位代码加入自选" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 8px;font-size:12px;width:135px;" />' +
-                    '<button class="sec-btn" id="btnAddWl">+ 加自选</button>' +
+                    '<button class="sec-btn active" id="btnModePool">监控池</button>' +
+                    '<button class="sec-btn" id="btnModePos">我的持仓</button>' +
                     '<span style="width:1px;height:14px;background:#333;"></span>' +
-                    '<button class="sec-btn active" data-src="all">全部</button>' +
-                    '<button class="sec-btn" data-src="自选">自选</button>' +
-                    '<button class="sec-btn" data-src="龙虎榜">龙虎榜</button>' +
-                    '<button class="sec-btn" data-src="股吧热榜">股吧热榜</button>' +
-                    '<button class="sec-btn" data-src="热门板块">热门板块</button>' +
+                    '<span id="poolControls" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                        '<input id="wlInput" type="text" placeholder="6位代码加自选" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 8px;font-size:12px;width:110px;" />' +
+                        '<button class="sec-btn" id="btnAddWl">+ 加自选</button>' +
+                        '<button class="sec-btn active" data-src="all">全部</button>' +
+                        '<button class="sec-btn" data-src="我的持仓">持仓</button>' +
+                        '<button class="sec-btn" data-src="自选">自选</button>' +
+                        '<button class="sec-btn" data-src="龙虎榜">龙虎榜</button>' +
+                        '<button class="sec-btn" data-src="股吧热榜">股吧热榜</button>' +
+                        '<button class="sec-btn" data-src="热门板块">热门板块</button>' +
+                    '</span>' +
+                '</div>' +
+                '<div id="posFormBox" style="display:none;background:#0d1117;border-bottom:1px solid #263238;padding:8px 10px;font-size:12px;">' +
+                    '<div style="color:#ffd740;font-weight:bold;margin-bottom:6px;">新增 / 修改实盘持仓（输入同代码自动覆盖更新）</div>' +
+                    '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:6px;">' +
+                        '<input id="posCode" placeholder="6位代码*" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="posBuyPx" type="number" step="0.001" placeholder="买入价*" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="posBuyDate" placeholder="买入日期 YYYY-MM-DD" value="' + escapeHtml(tt) + '" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="posShares" type="number" step="100" placeholder="股数(默认100)" value="100" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="posTp1" type="number" step="0.01" placeholder="止盈1(默认+6%)" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="posTp2" type="number" step="0.01" placeholder="止盈2(默认+12%)" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="posSl" type="number" step="0.01" placeholder="硬止损(默认-4%)" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<div style="display:flex;gap:4px;">' +
+                            '<input id="posTrail" type="number" step="0.5" value="3.0" title="移动止盈回撤%" style="width:50%;background:#151515;color:#fff;border:1px solid #333;padding:3px 4px;" />' +
+                            '<input id="posDays" type="number" step="1" value="5" title="时间止损天数" style="width:50%;background:#151515;color:#fff;border:1px solid #333;padding:3px 4px;" />' +
+                        '</div>' +
+                    '</div>' +
+                    '<div style="display:flex;gap:8px;align-items:center;">' +
+                        '<button class="sec-btn active" id="btnPosSave">保存持仓</button>' +
+                        '<span style="color:#888;font-size:11px;">最后两格依次为：移动止盈回撤% / 时间止损交易日数</span>' +
+                    '</div>' +
                 '</div>' +
                 '<div id="monPoolBody" style="flex:1;overflow:auto;padding:6px 10px;"><p style="color:#ffd740;">正在聚合四源监控池与实时行情…</p></div>';
 
@@ -2940,7 +3015,75 @@ var YYZ_TAG_LIST = [
                 '</div>' +
                 '<div id="monAlertBody" style="flex:1;overflow:auto;"><p style="color:#9e9e9e;padding:12px;">等待扫描异动信号…</p></div>';
 
+            function renderPositions() {
+                var body = document.getElementById("monPoolBody");
+                if (!body) return;
+                if (!positionsList.length) {
+                    body.innerHTML = "<div class='empty-detail'>暂无实盘持仓记录，请在上方表单录入买入价与日期，或在「决策集」一键录入</div>";
+                    return;
+                }
+                var h = '<table style="width:100%;font-size:12px;"><thead><tr>' +
+                    '<th>股票</th><th>买入价/日期</th><th>现价/浮盈%</th><th>已持/止盈止损</th><th>移动/时间</th><th>操作</th>' +
+                    '</tr></thead><tbody>';
+                for (var i = 0; i < positionsList.length; i++) {
+                    var p = positionsList[i];
+                    var pc = (p.pnl_pct || 0) >= 0 ? '#ff5252' : '#00e676';
+                    h += '<tr>' +
+                        '<td><a href="javascript:void(0)" style="color:#82b1ff;" onclick="jumpToStockPage(\'' + escapeHtml(p.code) + '\')">' + escapeHtml(p.name) + '</a><br><span style="color:#888;font-size:11px;">' + escapeHtml(p.code) + ' (' + p.shares + '股)</span></td>' +
+                        '<td>' + p.buy_price + '<br><span style="color:#888;font-size:11px;">' + escapeHtml(p.buy_date) + '</span></td>' +
+                        '<td>' + (p.current_price || '-') + '<br><span style="color:' + pc + ';font-weight:bold;">' + (p.pnl_pct >= 0 ? '+' : '') + (p.pnl_pct || 0) + '%</span></td>' +
+                        '<td style="font-size:11px;">持 ' + (p.held_days || 0) + '天<br><span style="color:#ff5252;">盈1:' + p.tp1 + ' 盈2:' + p.tp2 + '</span> <span style="color:#00e676;">损:' + p.stop_loss + '</span></td>' +
+                        '<td style="font-size:11px;">回撤 ' + p.trailing_pct + '%<br>' + p.time_stop_days + '日止损</td>' +
+                        '<td><a href="javascript:void(0)" style="color:#ffd740;font-size:11px;margin-right:6px;" class="pos-edit" data-idx="' + i + '">修改</a>' +
+                        '<a href="javascript:void(0)" style="color:#ff8a80;font-size:11px;" class="pos-del" data-code="' + escapeHtml(p.code) + '">平仓</a></td>' +
+                    '</tr>';
+                }
+                h += '</tbody></table>';
+                body.innerHTML = h;
+
+                var edits = body.querySelectorAll('.pos-edit');
+                for (var ei = 0; ei < edits.length; ei++) {
+                    edits[ei].onclick = function() {
+                        var item = positionsList[parseInt(this.getAttribute('data-idx'), 10)];
+                        if (!item) return;
+                        document.getElementById('posCode').value = item.code;
+                        document.getElementById('posBuyPx').value = item.buy_price;
+                        document.getElementById('posBuyDate').value = item.buy_date;
+                        document.getElementById('posShares').value = item.shares;
+                        document.getElementById('posTp1').value = item.tp1;
+                        document.getElementById('posTp2').value = item.tp2;
+                        document.getElementById('posSl').value = item.stop_loss;
+                        document.getElementById('posTrail').value = item.trailing_pct;
+                        document.getElementById('posDays').value = item.time_stop_days;
+                    };
+                }
+                var dels = body.querySelectorAll('.pos-del');
+                for (var di = 0; di < dels.length; di++) {
+                    dels[di].onclick = function() {
+                        var code = this.getAttribute('data-code');
+                        $.ajax({
+                            type: "post", url: PROXY_BASE + "/api/positions/remove",
+                            contentType: "application/json; charset=utf-8",
+                            data: JSON.stringify({ code: code }), dataType: "json",
+                            success: function() { fetchPositions(); fetchState(); }
+                        });
+                    };
+                }
+            }
+
+            function fetchPositions() {
+                $.ajax({
+                    type: "get", url: PROXY_BASE + "/api/positions", dataType: "json", timeout: 10000,
+                    success: function(res) {
+                        if (token !== sourceToken) return;
+                        positionsList = (res && res.list) ? res.list : [];
+                        if (leftMode === "positions") renderPositions();
+                    }
+                });
+            }
+
             function renderPool() {
+                if (leftMode !== "pool") return;
                 var body = document.getElementById("monPoolBody");
                 if (!body || !latestState) return;
                 var list = latestState.pool || [];
@@ -3086,6 +3229,7 @@ var YYZ_TAG_LIST = [
                         }
                         renderPool();
                         renderAlerts();
+                        if (leftMode === "positions") fetchPositions();
                     },
                     error: function() {
                         if (token !== sourceToken) return;
@@ -3094,6 +3238,56 @@ var YYZ_TAG_LIST = [
                     }
                 });
             }
+
+            document.getElementById("btnModePool").onclick = function() {
+                leftMode = "pool";
+                this.className = "sec-btn active";
+                document.getElementById("btnModePos").className = "sec-btn";
+                document.getElementById("poolControls").style.display = "inline-flex";
+                document.getElementById("posFormBox").style.display = "none";
+                renderPool();
+            };
+            document.getElementById("btnModePos").onclick = function() {
+                leftMode = "positions";
+                this.className = "sec-btn active";
+                document.getElementById("btnModePool").className = "sec-btn";
+                document.getElementById("poolControls").style.display = "none";
+                document.getElementById("posFormBox").style.display = "block";
+                fetchPositions();
+            };
+            document.getElementById("btnPosSave").onclick = function() {
+                var code = (document.getElementById("posCode").value || "").trim();
+                var bp = parseFloat(document.getElementById("posBuyPx").value);
+                if (!/^\d{6}$/.test(code) || !(bp > 0)) { showToast("请输入正确的6位代码和买入价"); return; }
+                var payload = {
+                    code: code,
+                    buy_price: bp,
+                    buy_date: (document.getElementById("posBuyDate").value || "").trim(),
+                    shares: parseInt(document.getElementById("posShares").value, 10) || 100,
+                    trailing_pct: parseFloat(document.getElementById("posTrail").value),
+                    time_stop_days: parseInt(document.getElementById("posDays").value, 10) || 5
+                };
+                var vTp1 = parseFloat(document.getElementById("posTp1").value);
+                var vTp2 = parseFloat(document.getElementById("posTp2").value);
+                var vSl = parseFloat(document.getElementById("posSl").value);
+                if (vTp1 > 0) payload.tp1 = vTp1;
+                if (vTp2 > 0) payload.tp2 = vTp2;
+                if (vSl > 0) payload.stop_loss = vSl;
+                $.ajax({
+                    type: "post", url: PROXY_BASE + "/api/positions/upsert",
+                    contentType: "application/json; charset=utf-8",
+                    data: JSON.stringify(payload), dataType: "json",
+                    success: function(res) {
+                        positionsList = (res && res.list) ? res.list : [];
+                        renderPositions();
+                        fetchState();
+                        showToast("持仓已保存并开启监控");
+                    },
+                    error: function(xhr) {
+                        showToast("保存失败：" + ((xhr.responseJSON && xhr.responseJSON.error) || "参数错误"));
+                    }
+                });
+            };
 
             var srcBtns = leftPool.querySelectorAll('.sec-btn[data-src]');
             for (var bi = 0; bi < srcBtns.length; bi++) {
