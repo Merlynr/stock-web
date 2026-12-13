@@ -2983,6 +2983,7 @@ var YYZ_TAG_LIST = [
                     '</div>' +
                     '<div style="display:flex;gap:8px;align-items:center;">' +
                         '<button class="sec-btn active" id="btnPosSave">保存持仓</button>' +
+                        '<button class="sec-btn" id="btnPosReset">重置</button>' +
                         '<span style="color:#888;font-size:11px;">最后两格依次为：移动止盈回撤% / 时间止损交易日数</span>' +
                     '</div>' +
                 '</div>' +
@@ -3035,37 +3036,49 @@ var YYZ_TAG_LIST = [
                         '<td style="font-size:11px;">持 ' + (p.held_days || 0) + '天<br><span style="color:#ff5252;">盈1:' + p.tp1 + ' 盈2:' + p.tp2 + '</span> <span style="color:#00e676;">损:' + p.stop_loss + '</span></td>' +
                         '<td style="font-size:11px;">回撤 ' + p.trailing_pct + '%<br>' + p.time_stop_days + '日止损</td>' +
                         '<td><a href="javascript:void(0)" style="color:#ffd740;font-size:11px;margin-right:6px;" class="pos-edit" data-idx="' + i + '">修改</a>' +
-                        '<a href="javascript:void(0)" style="color:#ff8a80;font-size:11px;" class="pos-del" data-code="' + escapeHtml(p.code) + '">平仓</a></td>' +
+                        '<a href="javascript:void(0)" style="color:#ff8a80;font-size:11px;" class="pos-del" data-code="' + escapeHtml(p.code) + '" data-name="' + escapeHtml(p.name) + '">平仓</a></td>' +
                     '</tr>';
                 }
                 h += '</tbody></table>';
                 body.innerHTML = h;
+
+                function fillPositionForm(item) {
+                    document.getElementById('posCode').value = item.code || '';
+                    document.getElementById('posBuyPx').value = item.buy_price || '';
+                    document.getElementById('posBuyDate').value = item.buy_date || tt;
+                    document.getElementById('posShares').value = item.shares || 100;
+                    document.getElementById('posTp1').value = item.tp1 || '';
+                    document.getElementById('posTp2').value = item.tp2 || '';
+                    document.getElementById('posSl').value = item.stop_loss || '';
+                    document.getElementById('posTrail').value = item.trailing_pct != null ? item.trailing_pct : 3.0;
+                    document.getElementById('posDays').value = item.time_stop_days || 5;
+                }
 
                 var edits = body.querySelectorAll('.pos-edit');
                 for (var ei = 0; ei < edits.length; ei++) {
                     edits[ei].onclick = function() {
                         var item = positionsList[parseInt(this.getAttribute('data-idx'), 10)];
                         if (!item) return;
-                        document.getElementById('posCode').value = item.code;
-                        document.getElementById('posBuyPx').value = item.buy_price;
-                        document.getElementById('posBuyDate').value = item.buy_date;
-                        document.getElementById('posShares').value = item.shares;
-                        document.getElementById('posTp1').value = item.tp1;
-                        document.getElementById('posTp2').value = item.tp2;
-                        document.getElementById('posSl').value = item.stop_loss;
-                        document.getElementById('posTrail').value = item.trailing_pct;
-                        document.getElementById('posDays').value = item.time_stop_days;
+                        fillPositionForm(item);
+                        document.getElementById('posBuyPx').focus();
                     };
                 }
                 var dels = body.querySelectorAll('.pos-del');
                 for (var di = 0; di < dels.length; di++) {
                     dels[di].onclick = function() {
                         var code = this.getAttribute('data-code');
+                        var name = this.getAttribute('data-name') || code;
+                        if (!window.confirm('确认平仓 ' + name + ' (' + code + ') 吗？平仓后将移除止盈止损监控。')) return;
                         $.ajax({
                             type: "post", url: PROXY_BASE + "/api/positions/remove",
                             contentType: "application/json; charset=utf-8",
                             data: JSON.stringify({ code: code }), dataType: "json",
-                            success: function() { fetchPositions(); fetchState(); }
+                            success: function() {
+                                fetchPositions();
+                                fetchState();
+                                showToast("已平仓 " + name + "，监控池已同步更新");
+                            },
+                            error: function() { showToast("平仓失败，请重试"); }
                         });
                     };
                 }
@@ -3109,7 +3122,7 @@ var YYZ_TAG_LIST = [
                     return;
                 }
                 var h = snapshotHtml + '<div style="font-size:11px;color:#888;margin:2px 0 6px 0;">共 ' + list.length + ' 只 | 上次扫描：' + escapeHtml(latestState.last_scan || '-') + '</div>';
-                h += '<table style="width:100%;font-size:12px;"><thead><tr><th>代码</th><th>名称</th><th>来源</th><th>现价</th><th>涨幅%</th><th>量比</th><th>换手%</th><th style="max-width:136px;">买卖点(买/盈/损)</th><th style="width:42px;white-space:nowrap;">操作</th></tr></thead><tbody>';
+                h += '<table style="width:100%;font-size:12px;"><thead><tr><th>代码</th><th>名称</th><th>来源</th><th>现价</th><th>涨幅%</th><th>量比</th><th>换手%</th><th style="max-width:128px;">买卖点(买/盈/损)</th><th style="width:76px;white-space:nowrap;">操作</th></tr></thead><tbody>';
                 for (var i = 0; i < list.length; i++) {
                     var it = list[i];
                     var c = it.pct >= 0 ? '#ff5252' : '#00e676';
@@ -3146,10 +3159,11 @@ var YYZ_TAG_LIST = [
                         '<td style="color:' + c + ';">' + (it.pct >= 0 ? '+' : '') + Number(it.pct || 0).toFixed(2) + '%</td>' +
                         '<td>' + Number(it.vol_ratio || 0).toFixed(2) + '</td>' +
                         '<td>' + Number(it.turnover || 0).toFixed(2) + '%</td>' +
-                        '<td style="font-size:11px;max-width:136px;white-space:normal;word-break:break-word;">' + targetCell + '</td>' +
+                        '<td style="font-size:11px;max-width:128px;white-space:normal;word-break:break-word;">' + targetCell + '</td>' +
                         '<td style="white-space:nowrap;">' + (isWl
-                            ? '<a href="javascript:void(0)" style="color:#ff8a80;font-size:11px;" class="wl-del" data-code="' + escapeHtml(it.code) + '">移出</a>'
-                            : '<a href="javascript:void(0)" style="color:#80cbc4;font-size:11px;" class="wl-add" data-code="' + escapeHtml(it.code) + '" data-name="' + escapeHtml(it.name) + '">+自选</a>') +
+                            ? '<a href="javascript:void(0)" style="color:#ff8a80;font-size:11px;margin-right:6px;" class="wl-del" data-code="' + escapeHtml(it.code) + '">移出</a>'
+                            : '<a href="javascript:void(0)" style="color:#80cbc4;font-size:11px;margin-right:6px;" class="wl-add" data-code="' + escapeHtml(it.code) + '" data-name="' + escapeHtml(it.name) + '">+自选</a>') +
+                        '<a href="javascript:void(0)" style="color:#ffd740;font-size:11px;" class="pos-quick" data-code="' + escapeHtml(it.code) + '" data-name="' + escapeHtml(it.name) + '" data-price="' + (it.price || '') + '">' + (it.pos_buy_price ? '调仓' : '建仓') + '</a>' +
                         '</td>' +
                     '</tr>';
                 }
@@ -3163,6 +3177,44 @@ var YYZ_TAG_LIST = [
                 var adds = body.querySelectorAll('.wl-add');
                 for (var a = 0; a < adds.length; a++) {
                     adds[a].onclick = function() { modWatchlist('/api/watchlist/add', { code: this.getAttribute('data-code'), name: this.getAttribute('data-name') }); };
+                }
+                var quicks = body.querySelectorAll('.pos-quick');
+                for (var q = 0; q < quicks.length; q++) {
+                    quicks[q].onclick = function() {
+                        var code = this.getAttribute('data-code');
+                        var name = this.getAttribute('data-name') || code;
+                        var px = this.getAttribute('data-price') || '';
+                        switchToPositionsTab(function() {
+                            var existing = null;
+                            for (var pi = 0; pi < positionsList.length; pi++) {
+                                if (positionsList[pi].code === code) { existing = positionsList[pi]; break; }
+                            }
+                            if (existing) {
+                                document.getElementById('posCode').value = existing.code;
+                                document.getElementById('posBuyPx').value = existing.buy_price;
+                                document.getElementById('posBuyDate').value = existing.buy_date;
+                                document.getElementById('posShares').value = existing.shares;
+                                document.getElementById('posTp1').value = existing.tp1 || '';
+                                document.getElementById('posTp2').value = existing.tp2 || '';
+                                document.getElementById('posSl').value = existing.stop_loss || '';
+                                document.getElementById('posTrail').value = existing.trailing_pct != null ? existing.trailing_pct : 3.0;
+                                document.getElementById('posDays').value = existing.time_stop_days || 5;
+                                showToast('已载入持仓 ' + name + '，可修改参数后保存');
+                            } else {
+                                document.getElementById('posCode').value = code;
+                                document.getElementById('posBuyPx').value = px;
+                                document.getElementById('posBuyDate').value = tt;
+                                document.getElementById('posShares').value = 100;
+                                document.getElementById('posTp1').value = '';
+                                document.getElementById('posTp2').value = '';
+                                document.getElementById('posSl').value = '';
+                                document.getElementById('posTrail').value = '3.0';
+                                document.getElementById('posDays').value = '5';
+                                showToast('已带入 ' + name + '（现价 ' + (px || '-') + '），确认买入价后点击保存');
+                            }
+                            document.getElementById('posBuyPx').focus();
+                        });
+                    };
                 }
             }
 
@@ -3251,6 +3303,26 @@ var YYZ_TAG_LIST = [
                 });
             }
 
+            function switchToPositionsTab(afterLoad) {
+                leftMode = "positions";
+                document.getElementById("btnModePos").className = "sec-btn active";
+                document.getElementById("btnModePool").className = "sec-btn";
+                document.getElementById("poolControls").style.display = "none";
+                document.getElementById("posFormBox").style.display = "block";
+                $.ajax({
+                    type: "get", url: PROXY_BASE + "/api/positions", dataType: "json", timeout: 10000,
+                    success: function(res) {
+                        if (token !== sourceToken) return;
+                        positionsList = (res && res.list) ? res.list : [];
+                        if (leftMode === "positions") renderPositions();
+                        if (typeof afterLoad === "function") afterLoad();
+                    },
+                    error: function() {
+                        if (typeof afterLoad === "function") afterLoad();
+                    }
+                });
+            }
+
             document.getElementById("btnModePool").onclick = function() {
                 leftMode = "pool";
                 this.className = "sec-btn active";
@@ -3260,14 +3332,21 @@ var YYZ_TAG_LIST = [
                 renderPool();
             };
             document.getElementById("btnModePos").onclick = function() {
-                leftMode = "positions";
-                this.className = "sec-btn active";
-                document.getElementById("btnModePool").className = "sec-btn";
-                document.getElementById("poolControls").style.display = "none";
-                document.getElementById("posFormBox").style.display = "block";
-                fetchPositions();
+                switchToPositionsTab();
+            };
+            document.getElementById("btnPosReset").onclick = function() {
+                document.getElementById("posCode").value = "";
+                document.getElementById("posBuyPx").value = "";
+                document.getElementById("posBuyDate").value = tt;
+                document.getElementById("posShares").value = "100";
+                document.getElementById("posTp1").value = "";
+                document.getElementById("posTp2").value = "";
+                document.getElementById("posSl").value = "";
+                document.getElementById("posTrail").value = "3.0";
+                document.getElementById("posDays").value = "5";
             };
             document.getElementById("btnPosSave").onclick = function() {
+                var btnSave = this;
                 var code = (document.getElementById("posCode").value || "").trim();
                 var bp = parseFloat(document.getElementById("posBuyPx").value);
                 if (!/^\d{6}$/.test(code) || !(bp > 0)) { showToast("请输入正确的6位代码和买入价"); return; }
@@ -3285,17 +3364,23 @@ var YYZ_TAG_LIST = [
                 if (vTp1 > 0) payload.tp1 = vTp1;
                 if (vTp2 > 0) payload.tp2 = vTp2;
                 if (vSl > 0) payload.stop_loss = vSl;
+                btnSave.disabled = true;
+                btnSave.textContent = "保存中…";
                 $.ajax({
                     type: "post", url: PROXY_BASE + "/api/positions/upsert",
                     contentType: "application/json; charset=utf-8",
                     data: JSON.stringify(payload), dataType: "json",
                     success: function(res) {
+                        btnSave.disabled = false;
+                        btnSave.textContent = "保存持仓";
                         positionsList = (res && res.list) ? res.list : [];
                         renderPositions();
                         fetchState();
-                        showToast("持仓已保存并开启监控");
+                        showToast("持仓已保存，监控池已同步更新");
                     },
                     error: function(xhr) {
+                        btnSave.disabled = false;
+                        btnSave.textContent = "保存持仓";
                         showToast("保存失败：" + ((xhr.responseJSON && xhr.responseJSON.error) || "参数错误"));
                     }
                 });
