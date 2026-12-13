@@ -1,8 +1,8 @@
 """小满 Windows 客户端。网络线程只通过队列向 Tk 主线程交付结果。"""
 
 import ctypes
-import hashlib
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -13,9 +13,10 @@ from datetime import datetime
 from tkinter import messagebox
 
 from activity import Activity, fit, work_area
+from buddy import KEY, Buddy
+from companion import signal
 from pet_data import (
     CST,
-    HOME,
     RISK,
     Mood,
     Store,
@@ -32,6 +33,11 @@ GOLD = "#ffd273"
 PAPER = "#fff7e4"
 GREEN = "#33634b"
 FONT = "Microsoft YaHei UI"
+# Logical pixels at 1x. Scale the entire desktop overlay, including text.
+OVERLAY_W = 144
+SPRITE_Y = 36
+OVERLAY_H = SPRITE_Y + GRID[1] + 2
+FOOT_Y = SPRITE_Y + 61
 
 
 def label(parent, text, fg=INK, size=10, **kw):
@@ -65,7 +71,9 @@ class Client(Pet):
         self.store = store
         self.cfg = store.cfg
         self.center = self.settings = self.detail = None
+        self.studio = None
         self.auth_prompted = False
+        self.report_status = "等待连接"
         self.trading = self.paused = False
         self.sample = None
         self.error = "正在连接…"
@@ -91,30 +99,33 @@ class Client(Pet):
         self.next_poll = self.next_market = 0
         self.market_error = self.pos_error = ""
         self.root = root
+        self.buddy = Buddy(self)
         root.title("小满 · 像素小金牛")
         root.overrideredirect(True)
         key = "#ff00ff"
         root.attributes("-topmost", True, "-transparentcolor", key)
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         x, y = self.cfg["x"], self.cfg["y"]
+        scale = self.cfg["pet_scale"]
+        self.scale = tk.IntVar(root, scale)
+        width, height = OVERLAY_W * scale, OVERLAY_H * scale
         if not isinstance(x, int):
-            x = max(0, sw - 300)
-        self.scale = tk.IntVar(root, self.cfg["pet_scale"])
-        height = 60 + GRID[1] * self.scale.get()
+            x = max(0, sw - width - 36)
         if not isinstance(y, int):
             y = max(0, sh - height - 77)
-        self.area = work_area(x + 132, y + height // 2)
-        x, y = fit(self.area, x, y, 264, height)
-        root.geometry(f"264x{height}+{x}+{y}")
-        c = self.canvas = tk.Canvas(root, width=264, height=height, bg=key, highlightthickness=0)
+        self.area = work_area(x + width // 2, y + height // 2)
+        x, y = fit(self.area, x, y, width, height)
+        root.geometry(f"{width}x{height}+{x}+{y}")
+        c = self.canvas = tk.Canvas(root, bg=key, highlightthickness=0)
         c.pack()
-        self.sprite = c.create_image(132, 54, anchor="n")
-        c.create_rectangle(4, 2, 260, 52, fill=MILK, outline=INK, width=2, tags="tip")
-        c.create_polygon(112, 51, 122, 61, 132, 51, fill=MILK, outline=INK, tags="tip")
-        self.header = c.create_text(132, 15, font=(FONT, 9, "bold"), fill=RED, tags="tip")
-        self.message = c.create_text(132, 36, font=(FONT, 9), fill=INK, tags="tip")
-        self.dot = c.create_oval(222, 64, 258, 94, fill=RED, outline=MILK, width=2, tags="badge")
-        self.number = c.create_text(240, 79, font=(FONT, 9, "bold"), fill="white", tags="badge")
+        self.sprite = c.create_image(0, 0, anchor="n")
+        self.panel = c.create_rectangle(0, 0, 0, 0, fill=MILK, outline=INK, tags="tip")
+        self.tail = c.create_polygon(0, 0, 0, 0, 0, 0, fill=MILK, outline=INK, tags="tip")
+        self.header = c.create_text(0, 0, fill=RED, tags="tip")
+        self.message = c.create_text(0, 0, fill=INK, tags="tip")
+        self.dot = c.create_oval(0, 0, 0, 0, fill=RED, outline=MILK, tags="badge")
+        self.number = c.create_text(0, 0, fill="white", tags="badge")
+        self.tip_text = ("", "")
         self.menu = tk.Menu(root, tearoff=False, font=(FONT, 10))
         self.size_menu = tk.Menu(self.menu, tearoff=False, font=(FONT, 10))
         for n, name in enumerate(("迷你", "适中", "原版"), 1):
@@ -124,7 +135,7 @@ class Client(Pet):
                 value=n,
                 command=self.resize_pet,
             )
-        self.place_badge()
+        self.layout_overlay()
         c.bind("<Button-3>", self.popup)
         c.bind("<Button-1>", self.press)
         c.bind("<B1-Motion>", self.drag)
@@ -145,6 +156,7 @@ class Client(Pet):
             messagebox.showerror("小满", "配置保存失败，请检查文件夹写入权限和磁盘空间。", parent=self.root)
 
     def exit(self):
+        self.buddy.bridge.close()
         self.save()
         self.root.destroy()
 
@@ -177,9 +189,9 @@ class Client(Pet):
 
     def constrain(self):
         x, y = self.root.winfo_x(), self.root.winfo_y()
-        height = 60 + GRID[1] * self.scale.get()
-        self.area = work_area(x + 132, y + height // 2)
-        nx, ny = fit(self.area, x, y, 264, height)
+        width, height = OVERLAY_W * self.scale.get(), OVERLAY_H * self.scale.get()
+        self.area = work_area(x + width // 2, y + height // 2)
+        nx, ny = fit(self.area, x, y, width, height)
         if (nx, ny) != (x, y):
             self.root.geometry(f"+{nx}+{ny}")
         return nx, ny
@@ -196,8 +208,10 @@ class Client(Pet):
             x, y = self.constrain()
             self.cfg.update(x=x, y=y)
             self.save()
-        elif e.y < 60 and self.canvas.itemcget("tip", "state") != "hidden":
-            if self.target:
+        elif "tip" in self.canvas.gettags("current"):
+            if self.target and "news_id" in self.target:
+                self.buddy.open(4, self.target["news_id"])
+            elif self.target:
                 self.show_detail(self.target)
             elif self.error:
                 self.configure()
@@ -229,6 +243,8 @@ class Client(Pet):
         for title, cmd in [
             ("小满的情报站", self.open_center),
             ("连接设置", self.configure),
+            ("数字分身与资讯", self.buddy.open),
+            ("暂停行为感知" if self.cfg["sense"] else "开启行为感知", self.buddy.switch),
             ("唤醒" if self.snooze else "休眠（仍接收重要消息）", self.sleep),
             ("开启声音" if not self.cfg["sound"] else "静音", lambda: self.toggle("sound")),
             ("显示金额" if self.cfg["privacy"] else "隐藏金额", lambda: self.toggle("privacy")),
@@ -253,10 +269,29 @@ class Client(Pet):
         self.activity.next_idle = time.monotonic() + 1
         self.save()
 
-    def place_badge(self):
-        x = min(240, 150 + 36 * self.scale.get())
-        self.canvas.coords(self.dot, x - 18, 64, x + 18, 94)
-        self.canvas.coords(self.number, x, 79)
+    def layout_overlay(self):
+        c = self.canvas
+        s = self.scale.get()
+        c.configure(width=OVERLAY_W * s, height=OVERLAY_H * s)
+        mid = OVERLAY_W // 2
+        for item, coords in (
+            (self.sprite, (mid, SPRITE_Y)),
+            (self.panel, (2, 1, OVERLAY_W - 2, 29)),
+            (self.tail, (mid - 6, 29, mid, 34, mid + 6, 29)),
+            (self.header, (mid, 9)),
+            (self.message, (mid, 21)),
+            (self.dot, (114, 37, 136, 55)),
+            (self.number, (125, 46)),
+        ):
+            c.coords(item, *(n * s for n in coords))
+        for item in (self.panel, self.tail, self.dot):
+            c.itemconfigure(item, width=s)
+        # Negative Tk font sizes use pixels, just like the pixel-art grid.
+        c.itemconfigure(self.header, font=(FONT, -8 * s, "bold"))
+        c.itemconfigure(self.message, font=(FONT, -8 * s))
+        c.itemconfigure(self.number, font=(FONT, -8 * s, "bold"))
+        if c.itemcget("tip", "state") != "hidden":
+            self.draw_tip_text()
 
     def resize_pet(self):
         scale = self.scale.get()
@@ -264,14 +299,13 @@ class Client(Pet):
         if old == scale:
             return
         # Keep the hoof line at grid row 61 fixed as the sprite changes size.
-        height = 60 + GRID[1] * scale
-        x = self.root.winfo_x()
-        y = self.root.winfo_y() + 61 * (old - scale)
-        x, y = fit(self.area, x, y, 264, height)
+        width, height = OVERLAY_W * scale, OVERLAY_H * scale
+        x = self.root.winfo_x() + OVERLAY_W // 2 * (old - scale)
+        y = self.root.winfo_y() + FOOT_Y * (old - scale)
+        x, y = fit(self.area, x, y, width, height)
         self.cfg.update(pet_scale=scale, x=x, y=y)
-        self.root.geometry(f"264x{height}+{x}+{y}")
-        self.canvas.configure(height=height)
-        self.place_badge()
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        self.layout_overlay()
         self.cache.clear()
         self.save()
 
@@ -288,6 +322,8 @@ class Client(Pet):
 
     def sleep(self):
         self.snooze = not self.snooze
+        self.buddy.routine.reset()
+        self.buddy.clear_action()
         self.summary()
 
     def tick(self):
@@ -307,13 +343,26 @@ class Client(Pet):
             busy="scan" in self.busy,
             held=self.pressed and self.moved,
             paused=bool(
-                self.hover or self.pressed or self.center or self.settings or self.detail or self.target
+                self.hover
+                or self.pressed
+                or self.center
+                or self.settings
+                or self.detail
+                or self.target
+                or self.studio
             ),
+            companion=self.buddy.pose(now),
         )
         walking = mode in ("walk", "run")
         if walking:
             x, y = self.activity.step(
-                now, self.area, self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_height(), mode
+                now,
+                self.area,
+                self.root.winfo_x(),
+                self.root.winfo_y(),
+                self.root.winfo_height(),
+                mode,
+                self.root.winfo_width(),
             )
             # Finish descending to the work-area edge before lying down.
             if y + self.root.winfo_height() < self.area[3]:
@@ -350,13 +399,22 @@ class Client(Pet):
             self.hide = None
         self.target = target
         self.canvas.itemconfigure("tip", state="normal")
-        for item, text in ((self.header, title), (self.message, msg)):
-            self.canvas.itemconfigure(item, text=text)
-            while len(text) > 2 and self.canvas.bbox(item)[2] - self.canvas.bbox(item)[0] > 245:
-                text = text[:-1]
-                self.canvas.itemconfigure(item, text=text + "…")
+        self.tip_text = (title, msg)
+        self.draw_tip_text()
         if not sticky:
             self.hide = self.root.after(6500, self.hide_tip)
+
+    def draw_tip_text(self):
+        title, msg = self.tip_text
+        for item, text in ((self.header, title), (self.message, msg)):
+            self.canvas.itemconfigure(item, text=text)
+            while (
+                len(text) > 2
+                and self.canvas.bbox(item)[2] - self.canvas.bbox(item)[0]
+                > (OVERLAY_W - 12) * self.scale.get()
+            ):
+                text = text[:-1]
+                self.canvas.itemconfigure(item, text=text + "…")
 
     def hide_tip(self):
         self.hide = None
@@ -425,6 +483,12 @@ class Client(Pet):
         threading.Thread(target=work, daemon=True).start()
 
     def pump(self):
+        # Keep optional companion integrations independent of the stock poll.
+        now = time.monotonic()
+        try:
+            self.buddy.poll(now)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, tk.TclError):
+            self.buddy.sample_error = True
         try:
             while not self.jobs.empty():
                 gen, kind, data, msg = self.jobs.get_nowait()
@@ -507,7 +571,14 @@ class Client(Pet):
                 self.pos_error = ""
             else:
                 self.launch("position")
-            self.ingest(data["alerts"], bool(previous_error))
+            self.report_status = (
+                "服务端读取简报失败"
+                if data.get("reports_error")
+                else "今天还没有简报"
+                if "reports" in data
+                else "需升级服务端才能接收简报"
+            )
+            self.ingest(data["alerts"] + data.get("reports", []), bool(previous_error))
         self.render()
 
     def ingest(self, alerts, reconnected=False):
@@ -524,7 +595,7 @@ class Client(Pet):
                 self.activity.play("coins", now, 2)
             elif "dataset_admitted" in recent and not self.store.pending():
                 self.activity.play("flag", now, 3)
-        if new or before != len(self.store.rows):
+        if new or self.store.report_updated or before != len(self.store.rows):
             self.save()
         self.badge()
         self.update_mood()
@@ -539,6 +610,7 @@ class Client(Pet):
         pending = self.store.pending()
         if pending or self.risk_until:
             mode = "bell"
+            self.buddy.clear_action()
         elif self.error:
             mode = "offline"
         elif not self.trading:
@@ -579,7 +651,7 @@ class Client(Pet):
         w.bind("<Escape>", lambda e: self.close(which))
         left, top, right, bottom = self.area
         x, y = self.root.winfo_x(), self.root.winfo_y()
-        x = x - width - 10 if x - left > width + 10 else x + 260
+        x = x - width - 10 if x - left > width + 10 else x + self.root.winfo_width() + 6
         y += self.root.winfo_height() - 43 - height
         x, y = fit((left + 6, top + 32, right - 6, bottom - 8), x, y, width, height)
         w.geometry(f"{width}x{height}+{x}+{y}")
@@ -625,6 +697,7 @@ class Client(Pet):
                 ):
                     return
                 self.store.rows.clear()
+                self.store.feeds.clear()
                 self.close("detail")
                 self.close("center")
                 self.positions, self.indices, self.watch = [], [], []
@@ -632,6 +705,9 @@ class Client(Pet):
                 self.badge()
             self.cfg["server"] = server
             self.store.auth = auth
+            self.buddy.invalidate()
+            if self.studio:
+                self.buddy.render_news()
             self.save()
             self.generation += 1
             self.busy.clear()
@@ -664,7 +740,7 @@ class Client(Pet):
         nav = bar(w)
         self.page = "消息"
         self.tabs = {}
-        for name in ("消息", "我的持仓", "自选股", "大盘"):
+        for name in ("消息", "简报", "我的持仓", "自选股", "大盘"):
             b = button(nav, name, lambda n=name: self.change_page(n))
             b.pack(side="left", padx=2, expand=True, fill="x")
             self.tabs[name] = b
@@ -729,7 +805,17 @@ class Client(Pet):
             b.config(bg=GOLD if self.page == name else MILK)
         status = self.error + " · 以下为缓存" if self.error else f"{self.status}  ·  扫描 {self.scan}"
         day = ""
-        if (
+        today = datetime.now(CST).date().isoformat()
+        report = next(
+            (a for a in self.store.rows if a["kind"] == "brief_close" and a.get("report_day") == today),
+            None,
+        )
+        if report and not self.cfg["privacy"]:
+            metrics = report["metrics"]
+            amount = metrics["amount"]
+            tag = "估算" if metrics["estimated"] else "核算"
+            day = "   今日盈亏缺失" if amount is None else f"   今日{tag} {amount:+,.2f} 元"
+        elif (
             self.positions
             and not self.cfg["privacy"]
             and all(p.get("current_price", 0) > 0 and p.get("day_pct", -100) > -100 for p in self.positions)
@@ -745,8 +831,21 @@ class Client(Pet):
         offset = lb.yview()[0]
         lb.delete(0, "end")
         self.display = []
-        if self.page == "消息":
-            today = datetime.now(CST).date().isoformat()
+        self.foot.config(
+            text="按北京时间生成  ·  点击查看历史简报"
+            if self.page == "简报"
+            else "单击查看详情  ·  止盈止损须单独确认"
+        )
+        if self.page == "简报":
+            for a in self.store.rows:
+                if category(a) != "简报":
+                    continue
+                self.display.append(a)
+                flag = "已读" if a["read"] else "未读"
+                lb.insert("end", f"  {flag}    {a['date']}    {a['time']}    {a['signal']}")
+                if not a["read"]:
+                    lb.itemconfig("end", fg=GREEN)
+        elif self.page == "消息":
             for a in self.store.rows:
                 cat, period = self.category.get(), self.period.get()
                 if cat not in ("全部", category(a)) and not (
@@ -779,7 +878,20 @@ class Client(Pet):
                 lb.insert("end", f"  {q.get('name', '')}  {q['code']}    {value}")
                 lb.itemconfig("end", fg=RED if pct > 0 else GREEN if pct < 0 else INK)
         if not self.display:
-            lb.insert("end", "   " + ((self.market_error if self.page == "大盘" else "") or "暂无记录"))
+            lb.insert(
+                "end",
+                "   "
+                + (
+                    (
+                        self.market_error
+                        if self.page == "大盘"
+                        else self.report_status
+                        if self.page == "简报"
+                        else ""
+                    )
+                    or "暂无记录"
+                ),
+            )
         lb.yview_moveto(offset)
 
     def select(self, e):
@@ -788,6 +900,8 @@ class Client(Pet):
             self.show_detail(self.display[sel[0]], self.page)
 
     def show_detail(self, a, page="消息", reveal=False):
+        if page == "简报":
+            page = "消息"
         if page == "消息" and not urgent(a):
             a["read"] = True
             self.changed()
@@ -802,7 +916,10 @@ class Client(Pet):
                 a["date"] + "  " + a.get("time", "") + "   ·   " + category(a),
                 "来源  " + " / ".join(a.get("sources") or [category(a)]),
             ]
-            if private and category(a) != "大盘":
+            if private and category(a) == "简报":
+                lines.append(a.get("summary", "已生成今日简报"))
+                lines.append("点击「本次显示金额」查看明细及计划。")
+            elif private and category(a) != "大盘":
                 lines.append("隐私模式已隐藏提醒正文。点击下方「本次显示金额」查看。")
             else:
                 lines.append(a.get("detail", ""))
@@ -871,10 +988,11 @@ class Client(Pet):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--event":
+        raise SystemExit(0 if len(sys.argv) == 3 and signal(KEY, sys.argv[2]) else 1)
     mutex = ctypes.windll.kernel32.CreateMutexW
     mutex.restype = ctypes.c_void_p
-    key = hashlib.sha256(str(HOME).lower().encode()).hexdigest()[:16]
-    handle = mutex(None, False, "Local\\Xiaoman-" + key)
+    handle = mutex(None, False, "Local\\Xiaoman-" + KEY)
     if handle and ctypes.windll.kernel32.GetLastError() == 183:
         return
     root = tk.Tk()

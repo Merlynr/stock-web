@@ -44,11 +44,11 @@ class ActivityTests(unittest.TestCase):
 
     def test_left_display_taskbar_and_unplug(self):
         area = (-1600, -100, 0, 760)
-        x, y = self.a.step(0.1, area, -1600, 550, 192, "run")
+        x, y = self.a.step(0.1, area, -1600, 550, 192, "run", 264)
         self.assertEqual(x, -1600)
         self.assertEqual(self.a.direction, 1)
         for n in range(2, 30):
-            x, y = self.a.step(n * 0.1, area, x, y, 192, "walk")
+            x, y = self.a.step(n * 0.1, area, x, y, 192, "walk", 264)
         self.assertGreater(x, -1600)
         self.assertEqual(y, 568)
         self.assertEqual(fit((0, 0, 1280, 720), x, y, 264, 192), (0, 528))

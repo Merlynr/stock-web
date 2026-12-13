@@ -89,7 +89,7 @@ class MenuTests(unittest.TestCase):
                     # Windows delivers the selected command after tk_popup returns.
                     app.menu.invoke("连接设置")
                     self.assertIsNotNone(app.settings)
-                    self.assertEqual(app.menu.index("end"), 8)
+                    self.assertEqual(app.menu.index("end"), 10)
                     app.close("settings")
                 self.assertEqual(popup.call_count, 2)
                 app.menu.invoke("开启自由活动")
@@ -100,7 +100,7 @@ class MenuTests(unittest.TestCase):
                 for scale in (1, 3, 2):
                     app.size_menu.invoke(scale - 1)
                     self.assertEqual(client.Store(app.store.path).cfg["pet_scale"], scale)
-                    self.assertEqual(int(app.canvas["height"]), 60 + 66 * scale)
+                    self.assertEqual(int(app.canvas["height"]), client.OVERLAY_H * scale)
                 app.receive("state", {}, "需要授权，右键打开连接设置")
                 self.assertIsNotNone(app.settings)
                 app.close("settings")
@@ -118,5 +118,11 @@ class MenuTests(unittest.TestCase):
                 for scale in (1, 2, 3):
                     app.size_menu.invoke(scale - 1)
                     tip, badge = app.canvas.bbox("tip"), app.canvas.bbox("badge")
-                    self.assertTrue(tip[2] <= 264 and badge[2] <= 264)
+                    width = client.OVERLAY_W * scale
+                    self.assertTrue(tip[2] <= width and badge[2] <= width)
+                    self.assertEqual(int(app.canvas["width"]), width)
+                    for item in (app.header, app.message, app.number):
+                        self.assertIn(f"-{8 * scale}", app.canvas.itemcget(item, "font"))
+                    self.assertEqual(app.target["kind"], "pos_sl")
+                    self.assertLessEqual(app.canvas.bbox(app.header)[3], app.canvas.bbox(app.message)[1])
                     self.assertLessEqual(tip[3], badge[1])

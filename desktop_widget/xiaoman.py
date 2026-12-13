@@ -6,6 +6,13 @@ import tkinter as tk
 
 from PIL import Image, ImageDraw, ImageTk
 
+if __package__:
+    from .companion import LABELS
+    from .props import draw_props
+else:
+    from companion import LABELS
+    from props import draw_props
+
 INK = "#512E25"
 MILK = "#FFF1CF"
 MODES = {
@@ -27,6 +34,7 @@ MODES = {
     "coins": ("撒金币", "触及止盈目标，请查看。"),
     "flag": ("举旗", "发现新的关注标的。"),
     "scan": ("望远镜", "正在扫描行情。"),
+    **{name: (title, "小满 · " + title) for name, title in LABELS.items()},
 }
 
 
@@ -325,6 +333,8 @@ def draw_pet(mode, t, scale=3, facing_left=False):
             w = 1 + round(2 * abs(math.cos(2 * math.pi * p)))
             d.ellipse((x - w, y - 4, x + w, y + 4), "#ffd737", "#a55114")
             box(WHITE, x, y - 2, 1, 4)
+    if mode in LABELS:
+        draw_props(im, mode, t)
     if facing_left:
         im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
     return im.resize((im.width * scale, im.height * scale), Image.Resampling.NEAREST)

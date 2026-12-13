@@ -8,6 +8,14 @@ import backend
 
 
 class TestMonitorSession(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        from pathlib import Path
+        db = patch.object(backend.assistant,"DB",Path(tmp.name)/"test.sqlite3")
+        db.start()
+        self.addCleanup(db.stop)
+
     def test_is_trading_session_weekday_and_weekend(self):
         cst = timezone(timedelta(hours=8))
         with patch.object(backend, "get_cn_holidays", return_value=set(backend._BUILTIN_CN_HOLIDAYS[2026])):

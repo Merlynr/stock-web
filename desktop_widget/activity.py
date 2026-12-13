@@ -56,7 +56,7 @@ class Activity:
         self.next_idle = now + 10
         self.until = now
 
-    def choose(self, now, mode, *, roaming, snooze, busy, held, paused):
+    def choose(self, now, mode, *, roaming, snooze, busy, held, paused, companion=""):
         if mode == "bell":
             if self.action == "coins" and now < self.until:
                 return "coins"
@@ -69,11 +69,16 @@ class Activity:
             return "lift"
         if busy or now < self.scan_until:
             return "scan"
-        if mode == "offline":
-            return mode
         if now < self.until:
             if self.action in ("look", "heart", "flag", "coins"):
                 return self.action
+            if self.action == "paper" and mode in ("idle", "nap"):
+                return "paper"
+        if mode in ("idle", "nap", "offline") and companion:
+            return companion
+        if mode == "offline":
+            return mode
+        if now < self.until:
             if mode in ("idle", "nap") and not paused:
                 return self.action
         if mode not in ("idle", "nap") or paused:
@@ -90,14 +95,14 @@ class Activity:
                 self.play("yawn", now, 2)
         return mode if now >= self.until else self.action
 
-    def step(self, now, area, x, y, height, mode):
+    def step(self, now, area, x, y, height, mode, width):
         dt = min(0.12, max(0, now - self.step_at))
         self.step_at = now
         speed = 145 if mode == "run" else 54
         dx = round(speed * dt) * self.direction
         floor = area[3] - height
         dy = min(round(145 * dt), abs(floor - y))
-        nx, ny = fit(area, x + dx, y + (dy if floor > y else -dy), 264, height)
+        nx, ny = fit(area, x + dx, y + (dy if floor > y else -dy), width, height)
         if nx != x + dx:
             self.direction *= -1
         return nx, ny

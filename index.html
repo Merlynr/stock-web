@@ -2974,6 +2974,8 @@ var YYZ_TAG_LIST = [
                         '<input id="posBuyPx" type="number" step="0.001" placeholder="买入价*" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
                         '<input id="posBuyDate" placeholder="买入日期 YYYY-MM-DD" value="' + escapeHtml(tt) + '" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
                         '<input id="posShares" type="number" step="100" placeholder="股数(默认100)" value="100" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="posFill" type="number" min="0" step="0.001" placeholder="加减仓成交价" title="修改股数时填写本次实际成交价，新增使用买入价" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="posFee" type="number" min="0" step="0.01" placeholder="本次费用（元）" title="含佣金税费，留空按零估算" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
                         '<input id="posTp1" type="number" step="0.01" placeholder="止盈1(默认+6%)" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
                         '<input id="posTp2" type="number" step="0.01" placeholder="止盈2(默认+12%)" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
                         '<input id="posSl" type="number" step="0.01" placeholder="硬止损(默认-4%)" style="background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
@@ -3067,6 +3069,7 @@ var YYZ_TAG_LIST = [
                 body.innerHTML = h;
 
                 function fillPositionForm(item) {
+                    document.getElementById("posFill").value = document.getElementById("posFee").value = "";
                     document.getElementById('posCode').value = item.code || '';
                     document.getElementById('posBuyPx').value = item.buy_price || '';
                     document.getElementById('posBuyDate').value = item.buy_date || tt;
@@ -3096,7 +3099,12 @@ var YYZ_TAG_LIST = [
                         var reason = window.prompt('确认平仓 ' + name + ' (' + code + ')？可输入卖出原因/复盘备注（点取消不平仓）：', '按计划止盈/止损');
                         if (reason === null) return;
                         var payload = { code: code, reason: reason.trim() };
-                        if (curPx > 0) payload.sell_price = curPx;
+                        var sold = window.prompt('实际平仓价（留空则日报标记缺失）', curPx > 0 ? String(curPx) : '');
+                        if (sold === null) return;
+                        var fee = window.prompt('本次总费用（元，含税费，留空按零估算）', '');
+                        if (fee === null) return;
+                        if (sold.trim()) payload.sell_price = sold.trim();
+                        if (fee.trim()) payload.fee = fee.trim();
                         $.ajax({
                             type: "post", url: PROXY_BASE + "/api/positions/remove",
                             contentType: "application/json; charset=utf-8",
@@ -3107,7 +3115,7 @@ var YYZ_TAG_LIST = [
                                 fetchState();
                                 showToast("已平仓 " + name + "，复盘已记录");
                             },
-                            error: function() { showToast("平仓失败，请重试"); }
+                            error: function(xhr) { showToast((xhr.responseJSON && xhr.responseJSON.error) || "平仓失败，请重试"); }
                         });
                     };
                 }
@@ -3223,6 +3231,7 @@ var YYZ_TAG_LIST = [
                                 if (positionsList[pi].code === code) { existing = positionsList[pi]; break; }
                             }
                             if (existing) {
+                                document.getElementById("posFill").value = document.getElementById("posFee").value = "";
                                 document.getElementById('posCode').value = existing.code;
                                 document.getElementById('posBuyPx').value = existing.buy_price;
                                 document.getElementById('posBuyDate').value = existing.buy_date;
@@ -3234,6 +3243,7 @@ var YYZ_TAG_LIST = [
                                 document.getElementById('posDays').value = existing.time_stop_days || 5;
                                 showToast('已载入持仓 ' + name + '，可修改参数后保存');
                             } else {
+                                document.getElementById("posFill").value = document.getElementById("posFee").value = "";
                                 document.getElementById('posCode').value = code;
                                 document.getElementById('posBuyPx').value = px;
                                 document.getElementById('posBuyDate').value = tt;
@@ -3382,6 +3392,7 @@ var YYZ_TAG_LIST = [
                 switchToPositionsTab();
             };
             document.getElementById("btnPosReset").onclick = function() {
+                document.getElementById("posFill").value = document.getElementById("posFee").value = "";
                 document.getElementById("posCode").value = "";
                 document.getElementById("posBuyPx").value = "";
                 document.getElementById("posBuyDate").value = tt;
@@ -3405,6 +3416,8 @@ var YYZ_TAG_LIST = [
                     trailing_pct: parseFloat(document.getElementById("posTrail").value),
                     time_stop_days: parseInt(document.getElementById("posDays").value, 10) || 5
                 };
+                payload.fill_price = document.getElementById("posFill").value;
+                payload.fee = document.getElementById("posFee").value;
                 var vTp1 = parseFloat(document.getElementById("posTp1").value);
                 var vTp2 = parseFloat(document.getElementById("posTp2").value);
                 var vSl = parseFloat(document.getElementById("posSl").value);
@@ -3420,6 +3433,7 @@ var YYZ_TAG_LIST = [
                     success: function(res) {
                         btnSave.disabled = false;
                         btnSave.textContent = "保存持仓";
+                        document.getElementById("posFill").value = document.getElementById("posFee").value = "";
                         positionsList = (res && res.list) ? res.list : [];
                         renderPositions();
                         fetchState();

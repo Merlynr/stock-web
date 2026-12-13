@@ -39,6 +39,7 @@ if __name__ == "__main__":
     sys.modules["backend"] = sys.modules[__name__]
 
 import dataset_builder
+import market_assistant as assistant
 import phase_tracker
 import positions_manager
 import recommender
@@ -124,6 +125,13 @@ def http_get_json(url: str, timeout: float = 8.0) -> Any:
     return json.loads(http_get_text(url, "utf-8", timeout))
 
 
+def _quote_stamp(raw):
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) < 12:
+        return {}
+    return {"quote_day": f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}", "quote_time": digits[8:12]}
+
+
 def fetch_indices() -> list[dict[str, Any]]:
     """获取四大核心指数实时行情（腾讯接口）。"""
     codes = "sh000001,sz399001,sz399006,sh000688"
@@ -141,6 +149,7 @@ def fetch_indices() -> list[dict[str, Any]]:
             "name": parts[1],
             "code": parts[2],
             "price": float(parts[3] or 0),
+            **_quote_stamp(parts[30]),
             "pct": float(parts[32] or 0),
             "amount_yi": round(amount_wan / 10000.0, 2),
         })
@@ -1000,6 +1009,7 @@ def fetch_batch_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
                 "name": p[1],
                 "price": price,
                 "prev_close": prev_close,
+                **_quote_stamp(p[30]),
                 "open": open_px,
                 "high": high,
                 "low": low,
@@ -1170,7 +1180,8 @@ def _check_price_target_alerts(
 def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
     global _MONITOR_LAST_SCAN, _MONITOR_POOL_ITEMS
     pool = build_monitor_pool(force=force_pool)
-    quotes = fetch_batch_quotes([p["code"] for p in pool])
+    codes = dict.fromkeys(p["code"] for p in pool + positions_manager.load_positions())
+    quotes = fetch_batch_quotes(list(codes))
     wl_map = {w["code"]: w for w in load_watchlist()}
     enriched_positions, pos_alerts = positions_manager.evaluate_positions(quotes, _ALERT_COOLDOWN)
     pos_map = {pos["code"]: pos for pos in enriched_positions}
@@ -1205,6 +1216,17 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
                 alerts.extend(_check_price_target_alerts(q, w_item, p["sources"]))
             new_alerts.extend(alerts)
 
+    now = datetime.now(_CST)
+    if enriched_positions and is_trading_session(now):
+        try:
+            sectors = _SECTOR_SNAPSHOTS["industry"]
+            # Read the last completed snapshot without a second upstream request.
+            fresh = 0 <= now.timestamp() - sectors.fetched_ts < sector_snapshots.REFRESH_SECONDS
+            changes = {r["name"]: r["pct"] for r in sectors.rows} if fresh else {}
+            industries = {c: cache_get("pet:industry:" + c, 86400) for c in pos_map}
+            new_alerts.extend(assistant.warnings(enriched_positions, quotes, industries, changes, now))
+        except Exception:
+            logging.exception("持仓预警生成失败")
     if pos_alerts:
         new_alerts.extend(pos_alerts)
 
@@ -1218,6 +1240,7 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
                 _MONITOR_ALERTS.insert(0, a)
                 dispatch_alert_notifications(a)
             del _MONITOR_ALERTS[80:]
+    _journal_alerts(new_alerts)
 
     return {
         "enabled": _MONITOR_ENABLED,
@@ -1409,6 +1432,7 @@ def notify_new_admitted_records(ds: dict[str, Any], date_str: str = "") -> list[
                 _MONITOR_ALERTS.insert(0, a)
                 dispatch_alert_notifications(a)
             del _MONITOR_ALERTS[80:]
+    _journal_alerts(new_alerts)
     return new_alerts
 
 
@@ -1429,6 +1453,116 @@ def _run_monitor_cycle(now: datetime | None = None) -> bool:
         except Exception:
             logging.exception("后台准入提醒生成失败")
     return True
+
+
+_TRADE_LOCK = threading.Lock()
+
+
+def _journal_alerts(alerts):
+    try:
+        assistant.record_alerts(alerts, datetime.now(_CST))
+    except Exception:
+        logging.exception("提醒统计写入失败")
+
+
+def _edit_position(payload, remove=False):
+    code = _norm_code(payload.get("code", ""))
+    payload = dict(payload)
+    for field in ("fee", "fill_price", "sell_price"):
+        payload[field] = assistant.optional_number(payload.get(field), field == "fee")
+    now = datetime.now(_CST)
+    if not payload.get("buy_date"):
+        payload["buy_date"] = now.date().isoformat()
+    with _TRADE_LOCK, positions_manager._LOCK:
+        before = next((p for p in positions_manager.load_positions() if p["code"] == code), None)
+        # Fail before editing holdings when the journal directory is unavailable.
+        with assistant.journal():
+            pass
+        if remove:
+            items = positions_manager.remove_position(
+                code, sell_price=payload["sell_price"], reason=str(payload.get("reason") or "").strip()
+            )
+        else:
+            items = positions_manager.upsert_position(payload)
+        after = next((p for p in items if p["code"] == code), None)
+        try:
+            assistant.trade(before, after, payload, now)
+        except Exception:
+            # Restore the original quantity if recording the fill fails.
+            positions_manager.save_positions(
+                ([before] if before else []) + [p for p in items if p["code"] != code]
+            )
+            raise
+        return items
+
+
+def _daily_cycle(now):
+    kind = scheduled = assistant.due(now, is_cn_market_holiday)
+    if kind:
+        today = assistant.stamp(now)
+        with assistant.journal() as con:
+            if assistant.records(con, today, kind):
+                kind = None
+    if kind:
+        prev = assistant.previous_day(now, is_cn_market_holiday)
+        positions = positions_manager.load_positions()
+        quotes, indices = {}, []
+        if kind == "brief_close":
+            try:
+                quotes = fetch_batch_quotes([p["code"] for p in positions])
+            except Exception:
+                logging.warning("持仓收盘报价获取失败")
+            try:
+                indices = fetch_indices()
+            except Exception:
+                logging.warning("指数收盘报价获取失败")
+            # Allow delayed closing ticks to arrive before publishing a partial report.
+            if now.astimezone(_CST).strftime("%H%M") < "1515":
+
+                def closed(q):
+                    return (
+                        q.get("quote_day") == today
+                        and q.get("quote_time", "") >= "1500"
+                        and q.get("price", 0) > 0
+                    )
+
+                if not all(closed(quotes.get(p["code"], {})) for p in positions) or not any(
+                    q.get("code") == "000001" and closed(q) for q in indices
+                ):
+                    return
+        with _TRADE_LOCK:
+            current = positions_manager.load_positions()
+            if current != positions:
+                return
+            assistant.publish(now, kind, prev, positions, load_watchlist(), quotes, indices)
+    if is_trading_session(now) or scheduled == "brief_open":
+        # Resolve industry membership off the scan thread, at most one lookup per cycle.
+        for p in positions_manager.load_positions():
+            key = "pet:industry:" + p["code"]
+            if cache_get(key, 86400) is None and not cache_get(key + ":attempt", 1800):
+                cache_set(key + ":attempt", True)
+                name = stock_intel.fetch_stock_intel(p["code"], timeout=3).get("industry")
+                if name:
+                    cache_set(key, name)
+                break
+
+
+def _daily_loop():
+    while True:
+        try:
+            if _MONITOR_ENABLED:
+                _daily_cycle(datetime.now(_CST))
+        except Exception:
+            logging.exception("每日行情助手生成失败")
+        time.sleep(60)
+
+
+def _pet_reports():
+    try:
+        return {"reports": assistant.reports(datetime.now(_CST))}
+    except Exception:
+        logging.exception("行情简报读取失败")
+        return {"reports": [], "reports_error": True}
 
 
 def _monitor_loop() -> None:
@@ -1575,6 +1709,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 "interval": _MONITOR_INTERVAL,
                 "last_scan": last_scan,
                 **({"pet_scan": pet_scan} if pet_scan else {}),
+                **(_pet_reports() if qs.get("pet")==["1"] else {}),
                 "pool": pool_copy,
                 "alerts": alerts_copy,
                 "sector_snapshots": (cache_get("monitor:pool_data", float("inf")) or {}).get("sector_snapshots", {}),
@@ -1844,7 +1979,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                     q = fetch_batch_quotes([code]).get(code, {})
                     if q.get("name"):
                         payload["name"] = q["name"]
-                items = positions_manager.upsert_position(payload)
+                items = _edit_position(payload)
                 scan_monitor_once(force_pool=True)
                 quotes = fetch_batch_quotes([p["code"] for p in items])
                 enriched, _ = positions_manager.evaluate_positions(quotes, {}, change_state={})
@@ -1856,10 +1991,14 @@ class AppHandler(SimpleHTTPRequestHandler):
             return
 
         if parsed.path == "/api/positions/remove":
-            code = _norm_code(payload.get("code", ""))
-            sell_px = payload.get("sell_price")
-            reason = str(payload.get("reason") or "").strip()
-            items = positions_manager.remove_position(code, sell_price=sell_px, reason=reason)
+            try:
+                items = _edit_position(payload,remove=True)
+            except ValueError as exc:
+                self._send_json({"error":str(exc)},400)
+                return
+            except Exception:
+                self._send_json({"error":"平仓记录写入失败"},500)
+                return
             scan_monitor_once(force_pool=True)
             self._send_json({"list": items, "reviews": positions_manager.load_trade_reviews(20)})
             return
@@ -1926,6 +2065,7 @@ def main() -> None:
     port = get_port()
     server = ThreadingHTTPServer((host, port), AppHandler)
     threading.Thread(target=_monitor_loop, daemon=True).start()
+    threading.Thread(target=_daily_loop, daemon=True).start()
     print(f"游资动向本地服务已启动: http://{host}:{port}/index.html")
     try:
         server.serve_forever()

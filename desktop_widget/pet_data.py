@@ -20,13 +20,27 @@ DEFAULT = dict(
     sound=True,
     pet_scale=2,
     roaming=False,
+    sense=False,
+    titles=False,
+    learn=False,
+    events=False,
+    subscriptions=[],
+    news_notify=False,
     x=None,
     y=None,
     poll_seconds=30,
     rest_seconds=120,
 )
 IMPORTANT = {"pos_sl", "pos_time", "pos_tp1", "pos_tp2", "pos_trailing", "price_sl", "price_tp"}
-RISK = {"pos_sl", "pos_time", "price_sl", "broken_limit", "pullback"}
+RISK = {
+    "pos_near_stop_loss",
+    "pos_sector_weak",
+    "pos_sl",
+    "pos_time",
+    "price_sl",
+    "broken_limit",
+    "pullback",
+}
 
 
 class Blob(ct.Structure):
@@ -66,6 +80,8 @@ def address(value):
 
 def category(a):
     kind = a.get("kind", "")
+    if kind in ("brief_open", "brief_close"):
+        return "简报"
     if kind.startswith("pos_"):
         return "持仓"
     if kind == "dataset_admitted":
@@ -91,10 +107,17 @@ class Store:
         self.cfg = DEFAULT.copy()
         self.auth = ["", ""]
         self.rows = []
+        self.routine = {}
+        self.feeds = []
+        self.cfg.update(excluded=[], keywords=[], rules={})
         if self.path.exists():
             obj = json.loads(self.path.read_text("utf-8-sig"))
             self.cfg.update({k: obj[k] for k in DEFAULT if k in obj})
             self.cfg["roaming"] = self.cfg["roaming"] is True
+            for key in ("sense", "titles", "learn", "events", "news_notify"):
+                self.cfg[key] = self.cfg[key] is True
+            if not isinstance(self.cfg["subscriptions"], list):
+                self.cfg["subscriptions"] = []
             if type(self.cfg["pet_scale"]) is not int or self.cfg["pet_scale"] not in (1, 2, 3):
                 self.cfg["pet_scale"] = DEFAULT["pet_scale"]
             if "pet_scale" not in obj and isinstance(self.cfg["y"], int):
@@ -105,17 +128,35 @@ class Store:
                 self.cfg[k] = max(15, min(3600, int(self.cfg[k])))
             if obj.get("protected"):
                 vault = json.loads(zlib.decompress(protect(base64.b64decode(obj["protected"]), True)))
+                self.routine = vault.get("routine", {})
+                self.cfg.update(
+                    excluded=vault.get("excluded", []),
+                    keywords=vault.get("keywords", []),
+                    rules=vault.get("rules", {}),
+                )
                 if vault["server"] == self.cfg["server"]:
+                    self.feeds = vault.get("feeds", [])
                     self.auth = vault["auth"]
                     self.rows = vault["rows"]
         self.merge([])
         self.save()
 
     def save(self):
-        payload = dict(server=self.cfg["server"], auth=self.auth, rows=self.rows)
+        payload = dict(
+            server=self.cfg["server"],
+            auth=self.auth,
+            rows=self.rows,
+            routine=self.routine,
+            feeds=self.feeds,
+            excluded=self.cfg["excluded"],
+            keywords=self.cfg["keywords"],
+            rules=self.cfg["rules"],
+        )
         data = zlib.compress(json.dumps(payload, ensure_ascii=False).encode())
         enc = base64.b64encode(protect(data)).decode()
-        text = json.dumps(dict(self.cfg, protected=enc), ensure_ascii=False, indent=2)
+        text = json.dumps(
+            {**{k: self.cfg[k] for k in DEFAULT}, "protected": enc}, ensure_ascii=False, indent=2
+        )
         with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
             tmp = Path(f.name)
             try:
@@ -134,6 +175,8 @@ class Store:
         now = now or time.time()
         self.rows = [a for a in self.rows if now - a["received"] < 30 * 86400]
         keys = {a["id"] for a in self.rows}
+        existing = {a["id"]: a for a in self.rows if category(a) == "简报"}
+        self.report_updated = False
         new = []
         for a in alerts:
             ts = float(a.get("event_ts") or now)
@@ -142,6 +185,12 @@ class Store:
             key = "|".join(
                 str(a.get(k, "")) for k in ("event_ts", "code", "kind", "time", "signal", "detail")
             )
+            if category(a) == "简报":
+                key = f"{a['kind']}:{a['report_day']}"
+                old = existing.get(key)
+                if old and ts > old["received"]:
+                    old.update(a, received=ts, time=datetime.fromtimestamp(ts, CST).strftime("%H:%M:%S"))
+                    self.report_updated = True
             if key in keys:
                 continue
             keys.add(key)
@@ -151,7 +200,13 @@ class Store:
             )
             if a.get("event_ts"):
                 row["time"] = stamp.strftime("%H:%M:%S")
-            new.append(row)
+            if category(a) == "简报" and (
+                now - ts > 3600 or stamp.date() != datetime.fromtimestamp(now, CST).date()
+            ):
+                row["read"] = True
+                self.rows.append(row)
+            else:
+                new.append(row)
         self.rows = sorted(new + self.rows, key=lambda a: -a["received"])
         return sorted(new, key=rank)
 
