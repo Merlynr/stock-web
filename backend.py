@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import os
 import re
 import smtplib
@@ -25,14 +27,18 @@ import urllib.request
 from datetime import datetime
 from email.mime.text import MIMEText
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 if WEB_DIR not in sys.path:
     sys.path.insert(0, WEB_DIR)
+if __name__ == "__main__":
+    sys.modules["backend"] = sys.modules[__name__]
 
 import phase_tracker
 import recommender
+import sector_snapshots
 import signal_tracker
 import stock_intel
 import strategy_backtest
@@ -51,6 +57,12 @@ ALLOWED_PROXY_HOSTS = {
 
 EM_UT_POOL = "7eea3edcaed734bea9cbfc24409ed989"
 EM_UT_LIST = "bd1d9ddb04089700cf9c27f6f7426281"
+EM_SECTOR_HOST = "82.push2.eastmoney.com"
+EM_SECTOR_LIMIT = 80
+_SECTOR_SNAPSHOTS = {
+    kind: sector_snapshots.SectorSnapshot(kind, Path(WEB_DIR) / "sector_cache" / f"{kind}.json")
+    for kind in ("industry", "concept")
+}
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, Any]] = {}
@@ -242,39 +254,49 @@ def get_market_overview(date_str: str) -> dict[str, Any]:
 
 
 def get_sectors(sector_type: str = "industry", limit: int = 30) -> dict[str, Any]:
-    fs = "m:90+t:2+f:!50" if sector_type == "industry" else "m:90+t:3+f:!50"
-    cache_key = f"sectors:{sector_type}:{limit}"
-    cached = cache_get(cache_key, 30.0)
-    if cached is not None:
-        return cached
+    return _SECTOR_SNAPSHOTS[sector_type].get(limit, lambda: fetch_sector_rows(sector_type))
 
-    url = (
-        f"https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz={limit}&po=1&np=1"
+
+def _sector_number(value: Any) -> float:
+    if value in (None, "", "-"):
+        return 0.0
+    if not isinstance(value, (int, float, str)):
+        raise ValueError("invalid sector quote number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("invalid sector quote number")
+    return number
+
+
+def fetch_sector_rows(sector_type: str) -> list[dict[str, Any]]:
+    fs = "m:90+t:2+f:!50" if sector_type == "industry" else "m:90+t:3+f:!50"
+    query = (
+        f"pn=1&pz={EM_SECTOR_LIMIT}&po=1&np=1"
         f"&ut={EM_UT_LIST}&fltt=2&invt=2&fid=f3&fs={urllib.parse.quote(fs)}"
         f"&fields=f12,f14,f2,f3,f62,f184,f128,f140,f136"
     )
-    data = http_get_json(url, timeout=8.0)
-    diff = (data.get("data") or {}).get("diff") or []
+    data = http_get_json(f"https://{EM_SECTOR_HOST}/api/qt/clist/get?{query}", timeout=8.0)
+    if not isinstance(data, dict) or data.get("rc", 0) != 0 or not isinstance(data.get("data"), dict):
+        raise ValueError("invalid sector ranking response")
+    diff = data["data"].get("diff")
+    if not isinstance(diff, list):
+        raise ValueError("invalid sector ranking rows")
     rows = []
     for item in diff:
-        net_in = float(item.get("f62") or 0)
+        if not isinstance(item, dict) or not item.get("f12") or not item.get("f14"):
+            raise ValueError("invalid sector ranking row")
         rows.append({
             "code": item.get("f12", ""),
             "name": item.get("f14", ""),
-            "price": item.get("f2", 0),
-            "pct": float(item.get("f3") or 0),
-            "net_in_yi": round(net_in / 1e8, 2),
-            "net_in_pct": float(item.get("f184") or 0),
+            "price": _sector_number(item.get("f2")),
+            "pct": _sector_number(item.get("f3")),
+            "net_in_yi": round(_sector_number(item.get("f62")) / 1e8, 2),
+            "net_in_pct": _sector_number(item.get("f184")),
             "lead_name": item.get("f128", ""),
             "lead_code": item.get("f140", ""),
-            "lead_pct": float(item.get("f136") or 0),
+            "lead_pct": _sector_number(item.get("f136")),
         })
-    res = {
-        "type": sector_type,
-        "updated_at": datetime.now().strftime("%H:%M:%S"),
-        "list": rows,
-    }
-    return cache_set(cache_key, res)
+    return rows
 
 
 def score_news_sentiment(text: str) -> tuple[str, bool]:
@@ -685,9 +707,9 @@ def dispatch_alert_notifications(alert: dict[str, Any]) -> None:
 def build_monitor_pool(force: bool = False) -> list[dict[str, Any]]:
     """合并 4 大数据源构建去重监控池（自选股 + 近期龙虎榜 + 股吧热榜 + 热门板块领涨股）。"""
     if not force:
-        cached = cache_get("monitor:pool_raw", 300.0)
+        cached = cache_get("monitor:pool_data", 300.0)
         if cached is not None:
-            return cached
+            return cached["items"]
 
     pool_map: dict[str, dict[str, Any]] = {}
 
@@ -736,16 +758,19 @@ def build_monitor_pool(force: bool = False) -> list[dict[str, Any]]:
         pass
 
     # 4. 热门板块（行业 + 概念前 10）领涨股
+    sector_status: dict[str, dict[str, Any]] = {}
     for stype in ("industry", "concept"):
         try:
             sec = get_sectors(stype, 10)
+            sector_status[stype] = {key: value for key, value in sec.items() if key != "list"}
             for row in sec.get("list") or []:
                 add_stock(row.get("lead_code", ""), row.get("lead_name", ""), "热门板块")
         except Exception:
             pass
 
     result = list(pool_map.values())[:80]
-    return cache_set("monitor:pool_raw", result)
+    cache_set("monitor:pool_data", {"items": result, "sector_snapshots": sector_status})
+    return result
 
 
 def fetch_batch_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
@@ -1071,9 +1096,18 @@ class AppHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/sectors":
             stype = (qs.get("type") or ["industry"])[0]
-            limit = int((qs.get("limit") or ["30"])[0])
+            if stype not in _SECTOR_SNAPSHOTS:
+                self._send_json({"error": "无效的板块类型"}, 400)
+                return
             try:
-                self._send_json(get_sectors(stype, min(limit, 80)))
+                limit = min(int((qs.get("limit") or ["30"])[0]), EM_SECTOR_LIMIT)
+                if limit <= 0:
+                    raise ValueError
+            except ValueError:
+                self._send_json({"error": "板块数量应为正整数"}, 400)
+                return
+            try:
+                self._send_json(get_sectors(stype, limit))
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
             return
@@ -1106,6 +1140,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 "last_scan": last_scan,
                 "pool": pool_copy,
                 "alerts": alerts_copy,
+                "sector_snapshots": (cache_get("monitor:pool_data", float("inf")) or {}).get("sector_snapshots", {}),
                 "watchlist": load_watchlist(),
                 "notify": masked_notify_config(),
             })
@@ -1308,6 +1343,7 @@ class AppHandler(SimpleHTTPRequestHandler):
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     port = get_port()
     threading.Thread(target=_monitor_loop, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)

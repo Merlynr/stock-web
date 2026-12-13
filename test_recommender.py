@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -36,6 +37,27 @@ def _make_klines(n: int = 80, start_price: float = 10.0, step: float = 0.08) -> 
 class TestRecommender(unittest.TestCase):
     def setUp(self) -> None:
         recommender.clear_cache()
+        mocks = ExitStack()
+        self.addCleanup(mocks.close)
+        self.record_signals = mocks.enter_context(patch.object(recommender.signal_tracker, "record_recommendations"))
+        mocks.enter_context(patch.object(backend, "fetch_zt_pool", return_value=[]))
+        mocks.enter_context(patch.object(recommender.stock_intel, "fetch_stock_intel", return_value={}))
+
+    def test_stale_sector_snapshot_is_reported_and_excluded_from_signals(self) -> None:
+        fetched_at = "2026-12-11T14:52:00+08:00"
+        with patch.object(backend, "get_market_overview", return_value={}), \
+             patch.object(backend, "get_sectors", side_effect=[
+                 {"status": "stale", "fetched_at": fetched_at, "list": [{"name": "算力"}]},
+                 {"status": "unavailable", "list": []},
+             ]), \
+             patch.object(backend, "get_news", return_value={"list": []}), \
+             patch.object(backend, "build_monitor_pool", return_value=[]), \
+             patch.object(backend, "fetch_batch_quotes", return_value={}):
+            result = recommender.get_recommendations("2026-12-11")
+        self.assertEqual(result["stale_sectors"], {"industry": fetched_at})
+        self.assertEqual(result["unavailable_sectors"], ["concept"])
+        self.assertEqual(result["top_sectors"][0]["name"], "算力")
+        self.record_signals.assert_not_called()
 
     def test_candidate_pool_filtering_and_priority(self) -> None:
         pool = [

@@ -14,6 +14,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from json import JSONDecodeError
 from typing import Any
 
 import seasonal_themes
@@ -22,7 +23,7 @@ import stock_intel
 import strategy_backtest
 import tech_analyzer
 
-RECS_CACHE_TTL = 90.0
+RECS_CACHE_TTL = 30 * 60
 DEEP_CACHE_TTL = 300.0
 MAX_CANDIDATES = 25
 MAX_WORKERS = 10
@@ -54,6 +55,7 @@ REGIME_CONFIG: dict[str, tuple[float, int]] = {
 
 _LOCAL_CACHE_LOCK = threading.Lock()
 _LOCAL_CACHE: dict[str, tuple[float, Any]] = {}
+_RECS_REFRESH_LOCK = threading.Lock()
 
 
 def _cache_get(key: str, ttl: float) -> Any | None:
@@ -1012,8 +1014,6 @@ def score_candidate(
 
 def get_recommendations(date_str: str | None = None, force: bool = False) -> dict[str, Any]:
     """Compute or return cached Today's Recommendations payload."""
-    import backend
-
     target_date = (date_str or datetime.now().strftime("%Y-%m-%d")).strip()
     cache_key = f"recs:{target_date}"
     if not force:
@@ -1021,12 +1021,35 @@ def get_recommendations(date_str: str | None = None, force: bool = False) -> dic
         if cached is not None:
             return cached
 
+    with _RECS_REFRESH_LOCK:
+        if not force:
+            cached = _cache_get(cache_key, RECS_CACHE_TTL)
+            if cached is not None:
+                return cached
+        return _cache_set(cache_key, _compute_recommendations(target_date, force))
+
+
+def _compute_recommendations(target_date: str, force: bool) -> dict[str, Any]:
+    import backend
+
     market = backend.get_market_overview(target_date)
     emotion = market.get("emotion") or {}
     phase = str(emotion.get("phase") or "repair")
 
-    ind_sec = backend.get_sectors("industry", 15).get("list") or []
-    con_sec = backend.get_sectors("concept", 15).get("list") or []
+    unavailable_sectors: list[str] = []
+    stale_sectors: dict[str, str] = {}
+    sector_lists: list[list[dict[str, Any]]] = []
+    for sector_type in ("industry", "concept"):
+        try:
+            snapshot = backend.get_sectors(sector_type, 15)
+        except (OSError, JSONDecodeError):
+            snapshot = {"status": "unavailable"}
+        if snapshot.get("status") == "unavailable":
+            unavailable_sectors.append(sector_type)
+        if snapshot.get("status") == "stale":
+            stale_sectors[sector_type] = snapshot["fetched_at"]
+        sector_lists.append(snapshot.get("list") or [])
+    ind_sec, con_sec = sector_lists
     news_items = backend.get_news(40).get("list") or []
     macro_news, _ = split_macro_and_stock_news(news_items)
     zt_pool: list[dict[str, Any]] = []
@@ -1092,10 +1115,11 @@ def get_recommendations(date_str: str | None = None, force: bool = False) -> dic
         )
 
     items.sort(key=lambda x: (x["score"], x["quote"]["pct"]), reverse=True)
-    try:
-        signal_tracker.record_recommendations(target_date, items[:10])
-    except Exception:
-        pass
+    if not unavailable_sectors and not stale_sectors:
+        try:
+            signal_tracker.record_recommendations(target_date, items[:10])
+        except Exception:
+            pass
 
     top_sectors = [
         {
@@ -1108,7 +1132,7 @@ def get_recommendations(date_str: str | None = None, force: bool = False) -> dic
         for s in ind_sec[:3]
     ]
 
-    result = {
+    return {
         "date": target_date,
         "updated_at": datetime.now().strftime("%H:%M:%S"),
         "generated_ts": time.time(),
@@ -1123,6 +1147,8 @@ def get_recommendations(date_str: str | None = None, force: bool = False) -> dic
             "sh_sz_amount_yi": market.get("sh_sz_amount_yi", 0),
         },
         "top_sectors": top_sectors,
+        "unavailable_sectors": unavailable_sectors,
+        "stale_sectors": stale_sectors,
         "month_themes": month_themes,
         "dynamic_themes": dynamic_themes,
         "macro_news": macro_news,
@@ -1130,4 +1156,3 @@ def get_recommendations(date_str: str | None = None, force: bool = False) -> dic
         "scored_count": len(items),
         "list": items,
     }
-    return _cache_set(cache_key, result)
