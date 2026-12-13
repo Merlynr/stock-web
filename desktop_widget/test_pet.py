@@ -65,3 +65,38 @@ class PetTests(unittest.TestCase):
             path.write_text(json.dumps(dict(json.loads(raw), server="https://example.org")))
             self.assertEqual(pd.Store(path).auth, ["", ""])
             self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+@unittest.skipUnless(os.name == "nt", "Windows Tk menu")
+class MenuTests(unittest.TestCase):
+    def test_delayed_menu_selection(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
+            import client
+
+        root = client.tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(client.Client, "launch"):
+            app = client.Client(root, client.Store(Path(tmp) / "Xiaoman.json"))
+            with patch.object(client.tk.Menu, "tk_popup") as popup:
+                for _ in range(2):
+                    app.popup(SimpleNamespace(x_root=1, y_root=1))
+                    # Windows delivers the selected command after tk_popup returns.
+                    app.menu.invoke("连接设置")
+                    self.assertIsNotNone(app.settings)
+                    self.assertEqual(app.menu.index("end"), 7)
+                    app.close("settings")
+                self.assertEqual(popup.call_count, 2)
+                self.assertEqual(app.scale.get(), 2)
+                for scale in (1, 3, 2):
+                    app.size_menu.invoke(scale - 1)
+                    self.assertEqual(client.Store(app.store.path).cfg["pet_scale"], scale)
+                    self.assertEqual(int(app.canvas["height"]), 60 + 66 * scale)
+                app.receive("state", {}, "需要授权，右键打开连接设置")
+                self.assertIsNotNone(app.settings)
+                app.close("settings")
+                app.receive("state", {}, "需要授权，右键打开连接设置")
+                self.assertIsNone(app.settings)

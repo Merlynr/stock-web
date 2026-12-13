@@ -23,7 +23,7 @@ from pet_data import (
     portfolio,
     urgent,
 )
-from xiaoman import INK, MILK, MODES, Pet
+from xiaoman import GRID, INK, MILK, MODES, Pet
 
 RED = "#ad3521"
 GOLD = "#ffd273"
@@ -63,6 +63,7 @@ class Client(Pet):
         self.store = store
         self.cfg = store.cfg
         self.center = self.settings = self.detail = None
+        self.auth_prompted = False
         self.trading = self.paused = False
         self.sample = None
         self.error = "正在连接…"
@@ -90,18 +91,28 @@ class Client(Pet):
         x, y = self.cfg["x"], self.cfg["y"]
         if not isinstance(x, int) or not 0 <= x <= sw - 240:
             x = max(0, sw - 300)
-        if not isinstance(y, int) or not 0 <= y <= sh - 260:
-            y = max(0, sh - 335)
-        root.geometry(f"264x258+{x}+{y}")
-        c = self.canvas = tk.Canvas(root, width=264, height=258, bg=key, highlightthickness=0)
+        self.scale = tk.IntVar(root, self.cfg["pet_scale"])
+        height = 60 + GRID[1] * self.scale.get()
+        if not isinstance(y, int) or not 0 <= y <= sh - height:
+            y = max(0, sh - height - 77)
+        root.geometry(f"264x{height}+{x}+{y}")
+        c = self.canvas = tk.Canvas(root, width=264, height=height, bg=key, highlightthickness=0)
         c.pack()
-        self.sprite = c.create_image(132, 153)
+        self.sprite = c.create_image(132, 54, anchor="n")
         c.create_rectangle(4, 2, 260, 52, fill=MILK, outline=INK, width=2, tags="tip")
         c.create_polygon(112, 51, 122, 61, 132, 51, fill=MILK, outline=INK, tags="tip")
         self.header = c.create_text(132, 15, font=(FONT, 9, "bold"), fill=RED, tags="tip")
         self.message = c.create_text(132, 36, font=(FONT, 9), fill=INK, tags="tip")
-        c.create_oval(222, 64, 258, 94, fill=RED, outline=MILK, width=2, tags="badge")
+        self.dot = c.create_oval(222, 64, 258, 94, fill=RED, outline=MILK, width=2, tags="badge")
         self.number = c.create_text(240, 79, font=(FONT, 9, "bold"), fill="white", tags="badge")
+        self.menu = tk.Menu(root, tearoff=False, font=(FONT, 10))
+        self.size_menu = tk.Menu(self.menu, tearoff=False, font=(FONT, 10))
+        for n, name in enumerate(("迷你", "适中", "原版"), 1):
+            self.size_menu.add_radiobutton(
+                label=f"{name}   {GRID[0] * n} × {GRID[1] * n}",
+                variable=self.scale, value=n, command=self.resize_pet,
+            )
+        self.place_badge()
         c.bind("<Button-3>", self.popup)
         c.bind("<Button-1>", self.press)
         c.bind("<B1-Motion>", self.drag)
@@ -141,7 +152,7 @@ class Client(Pet):
                 self.configure()
             else:
                 self.open_center()
-        elif e.x > 220 and e.y < 95:
+        elif "badge" in self.canvas.gettags("current"):
             self.open_center()
         else:
             self.click = self.root.after(260, self.summary)
@@ -157,7 +168,10 @@ class Client(Pet):
             self.open_center()
 
     def popup(self, e):
-        menu = tk.Menu(self.root, tearoff=False, font=(FONT, 10))
+        # Windows can dispatch the selection after tk_popup returns. Keep
+        # the Tcl callbacks alive until the next time the menu is opened.
+        menu = self.menu
+        menu.delete(0, "end")
         for title, cmd in [
             ("小满的情报站", self.open_center),
             ("连接设置", self.configure),
@@ -168,13 +182,30 @@ class Client(Pet):
             ("退出小满", lambda: self.root.after_idle(self.exit)),
         ]:
             menu.add_command(label=title, command=cmd)
-        try:
-            menu.tk_popup(e.x_root, e.y_root)
-        finally:
-            try:
-                menu.destroy()
-            except tk.TclError:
-                pass
+        menu.insert_cascade(2, label="桌宠大小", menu=self.size_menu)
+        menu.tk_popup(e.x_root, e.y_root)
+
+    def place_badge(self):
+        x = min(240, 150 + 36 * self.scale.get())
+        self.canvas.coords(self.dot, x - 18, 64, x + 18, 94)
+        self.canvas.coords(self.number, x, 79)
+
+    def resize_pet(self):
+        scale = self.scale.get()
+        old = self.cfg["pet_scale"]
+        if old == scale:
+            return
+        # Keep the hoof line at grid row 61 fixed as the sprite changes size.
+        height = 60 + GRID[1] * scale
+        x = self.root.winfo_x()
+        y = self.root.winfo_y() + 61 * (old - scale)
+        y = max(0, min(y, self.root.winfo_screenheight() - height))
+        self.cfg.update(pet_scale=scale, x=x, y=y)
+        self.root.geometry(f"264x{height}+{x}+{y}")
+        self.canvas.configure(height=height)
+        self.place_badge()
+        self.cache.clear()
+        self.save()
 
     def refresh(self):
         self.next_poll = self.next_market = 0
@@ -204,7 +235,7 @@ class Client(Pet):
             from PIL import ImageTk
             from xiaoman import draw_pet
 
-            self.cache[key] = ImageTk.PhotoImage(draw_pet(mode, key[1] / 16), master=self.root)
+            self.cache[key] = ImageTk.PhotoImage(draw_pet(mode, key[1] / 16, self.scale.get()), master=self.root)
         self.canvas.itemconfigure(self.sprite, image=self.cache[key])
         self.frame += 1
         self.root.after(63, self.tick)
@@ -349,6 +380,10 @@ class Client(Pet):
                 self.mode = "bell" if self.store.pending() else "offline"
                 self.summary()
                 self.render()
+                if msg.startswith("需要授权") and not self.auth_prompted:
+                    self.auth_prompted = True
+                    if not self.settings and not self.snooze:
+                        self.configure()
                 return
             if not self.trading and data.get("trading_session"):
                 self.next_market = 0
@@ -433,7 +468,7 @@ class Client(Pet):
         sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
         x, y = self.root.winfo_x(), self.root.winfo_y()
         x = x - width - 10 if x > width + 10 else min(x + 260, sw - width - 20)
-        y = min(y + 215 - height, sh - height - 80)
+        y = min(y + self.root.winfo_height() - 43 - height, sh - height - 80)
         w.geometry(f"{width}x{height}+{max(0, x)}+{max(32, y)}")
         w.focus_force()
         return w

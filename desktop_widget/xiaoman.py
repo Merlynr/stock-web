@@ -20,7 +20,7 @@ MODES = {
 }
 
 
-SIZE = (240, 198)
+GRID = (80, 66)
 # Native sprite grid. Draw at one pixel per cell and scale only after compositing.
 EDGE, SHADE, RUST = "#56271e", "#89391f", "#b85324"
 FUR, SUN, LIGHT = "#df762f", "#fa9c42", "#ffc26b"
@@ -28,8 +28,8 @@ CREAM, WHITE, TAN = "#ffe2ac", "#fff6d9", "#d99863"
 DARK, HOOF = "#382025", "#694035"
 
 
-def draw_pet(mode, t):
-    im = Image.new("RGBA", (80, 66))
+def draw_pet(mode, t, scale=3):
+    im = Image.new("RGBA", GRID)
     d = ImageDraw.Draw(im)
     wave = math.sin(math.pi * t)
     nap = mode == "nap"
@@ -266,7 +266,7 @@ def draw_pet(mode, t):
             else (".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#.."),
             EDGE,
         )
-    return im.resize(SIZE, Image.Resampling.NEAREST)
+    return im.resize((im.width * scale, im.height * scale), Image.Resampling.NEAREST)
 
 
 class Pet:

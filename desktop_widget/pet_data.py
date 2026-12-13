@@ -18,6 +18,7 @@ DEFAULT = dict(
     server="https://stock.taiche.eu.org",
     privacy=True,
     sound=True,
+    pet_scale=2,
     x=None,
     y=None,
     poll_seconds=30,
@@ -92,6 +93,11 @@ class Store:
         if self.path.exists():
             obj = json.loads(self.path.read_text("utf-8-sig"))
             self.cfg.update({k: obj[k] for k in DEFAULT if k in obj})
+            if type(self.cfg["pet_scale"]) is not int or self.cfg["pet_scale"] not in (1, 2, 3):
+                self.cfg["pet_scale"] = DEFAULT["pet_scale"]
+            if "pet_scale" not in obj and isinstance(self.cfg["y"], int):
+                # Old clients stored the top edge of a 3x sprite.
+                self.cfg["y"] += 61 * (3 - self.cfg["pet_scale"])
             self.cfg["server"] = address(self.cfg["server"])
             for k in ("poll_seconds", "rest_seconds"):
                 self.cfg[k] = max(15, min(3600, int(self.cfg[k])))

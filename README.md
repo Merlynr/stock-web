@@ -1,5 +1,7 @@
 # stock-web
 
+Windows 桌宠小满 · [使用与构建](desktop_widget/README.md) · [研发计划](desktop_widget/ROADMAP.md)
+
 A 股游资动向、大盘情绪周期、板块快讯、异动监控与 T+1 策略回测看板（零第三方依赖，Python 标准库直跑）。
 
 ## 启动方式
