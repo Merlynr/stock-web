@@ -192,7 +192,7 @@ class Windows(unittest.TestCase):
         def signed(v):
             return dict(version=v, sha256=digest, signature=key.sign(u.payload(v, digest)).hex())
 
-        meta = signed("2.1.1")
+        meta = signed("2.2.0")
         self.assertTrue(u.verify(meta, data))
         self.assertFalse(u.verify(signed("1.0.0"), data))
         with self.assertRaises(InvalidSignature):

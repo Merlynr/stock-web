@@ -129,6 +129,18 @@ TOPICS = {
     "movie": ("bilibili", "哔哩哔哩", "youtube", "netflix"),
     "music": ("网易云音乐", "spotify", "qq音乐"),
 }
+DEFAULT_RULES = {word: mode for mode, words in TOPICS.items() for word in words}
+
+
+def website_rules(saved, complete=False):
+    """Before 2.1.1 the vault held overrides, not the complete ordered list."""
+    rules = {word.lower(): mode for word, mode in saved.items() if word and mode in LABELS}
+    if not complete:
+        for word, mode in DEFAULT_RULES.items():
+            rules.setdefault(word, mode)
+    return rules
+
+
 EVENTS = ("build", "success", "bug", "commit", "server", "think", "code", "pair")
 SAMPLE_SECONDS = 3
 
@@ -143,10 +155,10 @@ def classify(exe, title="", idle=0, rules=None):
         return "nap"
     if exe in BROWSERS:
         lower = title.lower()
-        for keyword, mode in (rules or {}).items():
+        for keyword, mode in (DEFAULT_RULES if rules is None else rules).items():
             if keyword and keyword.lower() in lower and mode in LABELS:
                 return mode
-        return next((key for key, words in TOPICS.items() if any(w in lower for w in words)), "")
+        return ""
     return PROCESS.get(exe, "")
 
 

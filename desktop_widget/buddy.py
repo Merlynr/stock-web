@@ -11,7 +11,7 @@ from collections import Counter
 from datetime import datetime
 from tkinter import messagebox, ttk
 
-from companion import LABELS, SAMPLE_SECONDS, EventBridge, Routine, sample
+from companion import DEFAULT_RULES, LABELS, SAMPLE_SECONDS, EventBridge, Routine, sample
 from feeds import SOURCES, financial_feed, merge_feeds, public_feed, safe_link
 from pet_data import HOME, fetch
 
@@ -36,7 +36,10 @@ def rules_from(text):
         word, _, name = row.partition("=")
         if not word.strip() or name.strip() not in modes:
             raise ValueError("每行填写一个关键词和动作名称，例如  开发者社区=逛论坛")
-        result[word.strip().lower()] = modes[name.strip()]
+        key = word.strip().lower()
+        if key in result:
+            raise ValueError(f"关键词「{key}」重复，请保留一条规则")
+        result[key] = modes[name.strip()]
     return result
 
 
@@ -259,18 +262,23 @@ class Buddy:
         text(a, "忽略这些进程（逗号分隔，例如 chrome.exe）", True)
         self.excluded = entry(a, ", ".join(self.cfg["excluded"]))
         self.indicator = text(a, "")
-        text(b, "按浏览器标题匹配，优先使用下面的规则", True)
-        text(
-            b,
-            "每行一个关键词=动作，例如「开发者社区=逛论坛」。仅匹配可见标题文字，不能识别标题里没有的域名。",
-        )
-        self.rules = tk.Text(b, width=42, height=7, font=(FONT, 10), wrap="none")
-        self.rules.insert(
-            "1.0", "\n".join(k + "=" + LABELS[v] for k, v in self.cfg["rules"].items() if v in LABELS)
-        )
-        self.rules.pack(fill="x", pady=5)
-        text(b, "可选动作  " + "、".join(LABELS.values()))
-        text(b, "内置分类涵盖技术论坛、算法练习、考试、论文、Linux 文档、服务器运维、财经和影音。")
+        text(b, "网站分类 · 从上到下匹配浏览器标题", True)
+        text(b, "每行一个关键词=动作，不区分大小写。请把优先使用的规则放在前面。")
+        editor = tk.Frame(b, bg=PAPER)
+        self.rules = tk.Text(editor, width=42, height=7, font=(FONT, 10), wrap="char", undo=True)
+        scroll = ttk.Scrollbar(editor, command=self.rules.yview)
+        self.rules.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.rules.pack(fill="both", expand=True)
+        self.fill_rules(self.cfg["rules"])
+        self.rules.edit_reset()
+        actions = tk.Frame(b, bg=PAPER)
+        actions.pack(side="bottom", fill="x", pady=4)
+        button(actions, "恢复默认", self.restore_rules).pack(side="left")
+        button(actions, "保存设置", self.apply).pack(side="right")
+        hint = text(b, "可选动作  " + "、".join(LABELS.values()))
+        hint.pack_configure(side="bottom")
+        editor.pack(fill="both", expand=True, pady=5)
         text(c, "按这台电脑的本地时间统计", True)
         text(
             c,
@@ -295,7 +303,8 @@ class Buddy:
             "关键词仅在本地排序和筛选提醒。公开源直接联网，财经快讯通过股票服务获取。新消息在「资讯」中查看。",
         )
         self.feedback = {}
-        for page in (a, b, d):
+        self.rule_status = self.feedback[b] = text(actions, "")
+        for page in (a, d):
             button(page, "保存设置", self.apply).pack(side="bottom", pady=4)
             self.feedback[page] = text(page, "")
         self.feed_status = text(e, self.status)
@@ -332,6 +341,16 @@ class Buddy:
             )
         self.render_stats()
         self.tabs.select(tab)
+
+    def fill_rules(self, rules):
+        self.rules.delete("1.0", "end")
+        self.rules.insert("1.0", "\n".join(f"{k}={LABELS[v]}" for k, v in rules.items()))
+        self.rules.mark_set("insert", "1.0")
+        self.rules.yview_moveto(0)
+
+    def restore_rules(self):
+        self.fill_rules(DEFAULT_RULES)
+        self.rule_status.configure(text="已填入默认值，保存后生效")
 
     def preview_pose(self, mode):
         self.app.activity.cancel(time.monotonic())

@@ -35,6 +35,16 @@ class SenseTests(unittest.TestCase):
         self.assertEqual(cp.classify("code.exe", idle=301), "nap")
         self.assertEqual(cp.classify("unknown.exe", "GitHub"), "")
 
+    def test_legacy_rules_and_deletion(self):
+        migrated = cp.website_rules({"GitHub": "code", "私有论坛": "forum"})
+        self.assertEqual(cp.classify("chrome.exe", "GitHub Copilot", rules=migrated), "code")
+        self.assertEqual(migrated["力扣"], "puzzle")
+        self.assertEqual(migrated["私有论坛"], "forum")
+        del migrated["github"]
+        self.assertEqual(cp.classify("chrome.exe", "GitHub", rules=cp.website_rules(migrated, True)), "")
+        self.assertEqual(cp.classify("chrome.exe", "GitHub", rules={}), "")
+        self.assertEqual(cp.DEFAULT_RULES["github"], "forum")
+
     def test_routine(self):
         now = datetime(2026, 12, 13, 15)
         data = {}
@@ -129,7 +139,8 @@ class CompanionWindowTests(unittest.TestCase):
             self.assertEqual(b.pose(time.monotonic()), "pair")
             b.vars["sense"].set(True)
             b.vars["learn"].set(True)
-            b.rules.insert("1.0", "private-example=逛论坛")
+            self.assertEqual(buddy.rules_from(b.rules.get("1.0", "end")), cp.DEFAULT_RULES)
+            b.rules.insert("1.0", "private-example=逛论坛\n")
             b.words.insert(0, "local-example")
             b.apply()
             now = time.monotonic()
@@ -142,7 +153,15 @@ class CompanionWindowTests(unittest.TestCase):
             self.assertEqual(sample.call_count, 2)
             self.assertNotIn("private-example", path.read_text(encoding="utf8"))
             self.assertNotIn("local-example", path.read_text(encoding="utf8"))
-            self.assertEqual(client.Store(path).cfg["rules"], {"private-example": "forum"})
+            self.assertEqual(client.Store(path).cfg["rules"]["private-example"], "forum")
+            b.rules.delete("1.0", "end")
+            b.apply()
+            self.assertEqual(client.Store(path).cfg["rules"], {})
+            b.restore_rules()
+            self.assertEqual(client.Store(path).cfg["rules"], {})
+            b.apply()
+            self.assertEqual(client.Store(path).cfg["rules"], cp.DEFAULT_RULES)
+            self.assertFalse(client.Store(path).cfg["titles"])
             with patch.object(buddy.messagebox, "askyesno", return_value=True):
                 b.clear_stats()
             self.assertFalse(client.Store(path).routine)

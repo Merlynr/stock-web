@@ -14,6 +14,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib import error, parse, request
 
+if __package__:
+    from .companion import website_rules
+else:
+    from companion import website_rules
+
 CST = timezone(timedelta(hours=8))
 HOME = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 DEFAULT = dict(
@@ -126,7 +131,7 @@ class Store:
         self.life = {}
         self.routine = {}
         self.feeds = []
-        self.cfg.update(excluded=[], keywords=[], rules={})
+        self.cfg.update(excluded=[], keywords=[], rules=website_rules({}))
         if self.path.exists():
             obj = json.loads(self.path.read_text("utf-8-sig"))
             self.cfg.update({k: obj[k] for k in DEFAULT if k in obj})
@@ -165,7 +170,7 @@ class Store:
                 self.cfg.update(
                     excluded=vault.get("excluded", []),
                     keywords=vault.get("keywords", []),
-                    rules=vault.get("rules", {}),
+                    rules=website_rules(vault.get("rules", {}), vault.get("complete_rules", False)),
                 )
                 if vault["server"] == self.cfg["server"]:
                     self.feeds = vault.get("feeds", [])
@@ -189,6 +194,7 @@ class Store:
             excluded=self.cfg["excluded"],
             keywords=self.cfg["keywords"],
             rules=self.cfg["rules"],
+            complete_rules=True,
         )
         data = zlib.compress(json.dumps(payload, ensure_ascii=False).encode())
         enc = base64.b64encode(protect(data)).decode()
