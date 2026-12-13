@@ -179,6 +179,49 @@ class Windows(unittest.TestCase):
         with self.assertRaises(ValueError):
             preferences.validate(dict(pd.DEFAULT, swing="nan"))
 
+    def test_release_source_and_token_isolation(self):
+        import updater as u
+        from types import SimpleNamespace
+
+        app = SimpleNamespace(
+            cfg={"server_updates": False, "updates": False},
+            generation=1,
+            options=True,
+            silent=lambda: False,
+        )
+        check = u.Updater()
+        with patch.object(u, "download", return_value=None) as download:
+            check.check(app)
+            result = check.results.get(timeout=3)
+            download.assert_called_once_with()
+            check.results.put(result)
+            check.poll(app, 0)
+            self.assertIn("GitHub", check.status)
+            self.assertIn("已是最新版本", check.status)
+
+    def test_redirects_and_diagnostics(self):
+        import updater as u
+
+        req = u.request.Request(u.RELEASES + "/latest/download/latest.json")
+        redirect = u.AssetRedirect()
+        for url in (
+            "http://github.com/a",
+            "https://github.com.other.example/path",
+            "https://user@github.com/a",
+        ):
+            with self.assertRaises(u.UpdateError):
+                redirect.redirect_request(req, None, 302, "", {}, url)
+        safe = redirect.redirect_request(
+            req, None, 302, "", {}, "https://release-assets.githubusercontent.com/asset"
+        )
+        self.assertEqual(safe.host, "release-assets.githubusercontent.com")
+        self.assertIn("403", u.failure(u.error.HTTPError("https://example.org", 403, "", {}, None)))
+        self.assertIn("超时", u.failure(u.error.URLError(TimeoutError())))
+        self.assertIn("HTTPS", u.failure(u.error.URLError(ssl.SSLError())))
+        with patch.object(u, "read_asset", return_value=b"bad"):
+            with self.assertRaisesRegex(u.UpdateError, "清单格式"):
+                u.download()
+
     def test_sign_and_rollback(self):
         import updater as u
         from cryptography.exceptions import InvalidSignature
@@ -194,6 +237,23 @@ class Windows(unittest.TestCase):
 
         meta = signed("2.2.0")
         self.assertTrue(u.verify(meta, data))
+        with patch.object(u, "read_asset", side_effect=[json.dumps(meta).encode(), data]) as reader:
+            self.assertEqual(u.download(), (meta, data))
+            first, second = reader.call_args_list
+            self.assertEqual(first.args[1], u.RELEASES + "/latest/download/latest.json")
+            self.assertEqual(first.args[3], {})
+            self.assertEqual(second.args[1], u.RELEASES + "/download/v2.2.0/Xiaoman.exe")
+            self.assertEqual(second.args[3], {})
+        with patch.object(u, "read_asset", return_value=json.dumps(signed("1.0.0")).encode()) as reader:
+            self.assertIsNone(u.download("https://example.org", ["test-id", "test-secret"]))
+            self.assertEqual(reader.call_args.args[1], "https://example.org/xiaoman-release/latest.json")
+            self.assertIn("CF-Access-Client-Id", reader.call_args.args[3])
+        with patch.object(
+            u, "read_asset", return_value=json.dumps(dict(meta, version="3.0.0")).encode()
+        ) as reader:
+            with self.assertRaisesRegex(u.UpdateError, "签名无效"):
+                u.download()
+            reader.assert_called_once()
         self.assertFalse(u.verify(signed("1.0.0"), data))
         with self.assertRaises(InvalidSignature):
             u.verify(dict(meta, version="3.0.0"), data)

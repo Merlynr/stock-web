@@ -1,4 +1,4 @@
-"""Opt-in, same-origin signed Windows updates. Never follow redirects with auth."""
+"""Signed Windows updates. GitHub releases and authenticated self-hosting use separate transports."""
 
 import hashlib
 import json
@@ -6,6 +6,8 @@ import os
 import queue
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -13,11 +15,13 @@ import threading
 import time
 from pathlib import Path
 from tkinter import messagebox
-from urllib import error, request
+from urllib import error, parse, request
 
 from pet_data import NoRedirect
 
-VERSION = "2.1.2"
+VERSION = "2.1.3"
+RELEASES = "https://github.com/Merlynr/stock-web/releases"
+ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 PUBLIC = "79e5c6528127e6c17e42e67b10a9bdec44d42c212ab38027e316c89f8f8570ec"
 LIMIT = 80 * 1024 * 1024
 EXE = "Xiaoman.exe"
@@ -48,27 +52,86 @@ def verify(meta, body=None):
     return version(v) > version(VERSION)
 
 
-def download(server, auth):
-    if not server.startswith("https://"):
-        raise ValueError("更新需要 HTTPS")
+class UpdateError(ValueError):
+    """Only display messages authored here, never raw response data or signed URLs."""
+
+
+class AssetRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        dest = parse.urlsplit(newurl)
+        if dest.scheme != "https" or dest.netloc.lower() not in ASSET_HOSTS:
+            raise UpdateError("更新链接跳转到了不受信任的地址，已停止。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def read_asset(opener, url, limit, headers):
+    req = request.Request(url, headers={"User-Agent": "Xiaoman/" + VERSION, **headers})
+    with opener.open(req, timeout=30) as res:
+        if res.headers.get_content_type() == "text/html":
+            raise UpdateError("更新地址返回了网页，请检查登录或下载权限。")
+        data = res.read(limit + 1)
+        if len(data) > limit:
+            raise UpdateError("更新文件超过大小限制。")
+        return data
+
+
+def download(server=None, auth=None):
+    from cryptography.exceptions import InvalidSignature
+
     headers = {}
-    if all(auth):
-        headers = {"CF-Access-Client-Id": auth[0], "CF-Access-Client-Secret": auth[1]}
+    if server is None:
+        opener = request.build_opener(AssetRedirect())
+        base = RELEASES + "/latest/download/"
+    else:
+        if not server.startswith("https://"):
+            raise UpdateError("自建更新服务需要 HTTPS。")
+        opener = request.build_opener(NoRedirect())
+        base = server + "/xiaoman-release/"
+        if auth and all(auth):
+            headers = {"CF-Access-Client-Id": auth[0], "CF-Access-Client-Secret": auth[1]}
 
-    def read(name, limit):
-        req = request.Request(server + "/xiaoman-release/" + name, headers=headers)
-        with request.build_opener(NoRedirect()).open(req, timeout=30) as res:
-            data = res.read(limit + 1)
-            if len(data) > limit:
-                raise ValueError("更新文件超限")
-            return data
-
-    meta = json.loads(read("latest.json", 4096))
-    if not verify(meta):
+    manifest = read_asset(opener, base + "latest.json", 4096, headers)
+    try:
+        meta = json.loads(manifest)
+        newer = verify(meta)
+    except InvalidSignature as exc:
+        raise UpdateError("更新清单签名无效，已停止下载。") from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise UpdateError("更新清单格式无效，请检查 latest.json。") from exc
+    if not newer:
         return None
-    body = read(EXE, LIMIT)
-    verify(meta, body)
+    if server is None:
+        # Pin the binary to the signed version even if a new release appears mid-check.
+        base = RELEASES + "/download/v" + meta["version"] + "/"
+    body = read_asset(opener, base + EXE, LIMIT, headers)
+    try:
+        verify(meta, body)
+    except (InvalidSignature, ValueError) as exc:
+        raise UpdateError("安装包与签名清单不符，已停止安装。") from exc
     return meta, body
+
+
+def failure(exc):
+    if isinstance(exc, UpdateError):
+        return str(exc)
+    if isinstance(exc, error.HTTPError):
+        hint = {
+            401: "需要授权",
+            403: "访问被拒，请检查更新源的访问权限",
+            404: "未找到发布文件",
+            429: "请求过于频繁，请稍后重试",
+        }.get(exc.code, "请稍后重试")
+        if 300 <= exc.code < 400:
+            hint = "更新请求被重定向，请检查登录和地址"
+        return f"HTTP {exc.code} · {hint}"
+    cause = getattr(exc, "reason", exc)
+    if isinstance(cause, ssl.SSLError):
+        return "HTTPS 验证失败，请检查证书和系统时间。"
+    if isinstance(cause, TimeoutError):
+        return "下载超时，请稍后重试。"
+    if isinstance(cause, socket.gaierror):
+        return "域名解析失败，请检查 DNS。"
+    return "更新请求失败，请检查网络和代理。"
 
 
 def launch(path, *args):
@@ -202,19 +265,18 @@ class Updater:
             return
         self.busy = True
         self.next = time.monotonic() + 86400
-        self.status = "正在检查签名版本…"
-        server = app.cfg["server"]
-        auth = list(app.store.auth)
+        custom = app.cfg["server_updates"]
+        source = "自建服务" if custom else "GitHub"
+        self.status = f"正在检查 {source} 签名版本…"
+        args = (app.cfg["server"], list(app.store.auth)) if custom else ()
         gen = app.generation
 
         def run():
             try:
-                result = download(server, auth)
-            except error.HTTPError as e:
-                result = "服务端尚未发布版本" if e.code == 404 else f"更新服务 HTTP {e.code}"
-            except Exception:
-                result = "未能验证更新，请检查网络、HTTPS 地址或发布签名。"
-            self.results.put((gen, automatic, result))
+                result = download(*args)
+            except Exception as exc:
+                result = failure(exc)
+            self.results.put((gen, automatic, custom, result))
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -223,13 +285,18 @@ class Updater:
             self.check(app, True)
         if self.results.empty() or app.silent() and not app.options:
             return
-        gen, automatic, result = self.results.get_nowait()
+        gen, automatic, custom, result = self.results.get_nowait()
         self.busy = False
-        if gen != app.generation or automatic and not app.cfg["updates"]:
+        if (
+            custom != app.cfg["server_updates"]
+            or (custom and gen != app.generation)
+            or (automatic and not app.cfg["updates"])
+        ):
             self.status = "检查已取消"
             return
         if isinstance(result, str) or not result:
-            self.status = result or "当前已是最新版本"
+            source = "自建服务" if custom else "GitHub"
+            self.status = source + " · " + (result or "当前已是最新版本")
             return
         meta, body = result
         self.status = f"已验证新版 {meta['version']}"

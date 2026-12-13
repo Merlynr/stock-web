@@ -269,12 +269,13 @@ class Preferences:
         text(network, "长时间离线或服务重置时可能无法补齐历史消息。")
         text(version, "小满  ·  Windows x64  ·  " + VERSION, True)
         check(version, "updates", "每天自动检查并下载签名更新，安装前确认")
+        check(version, "server_updates", "改用自建股票服务检查更新（保存后生效）")
         update_status = tk.StringVar(w)
         tk.Label(
             version, textvariable=update_status, bg=PAPER, fg=GREEN, wraplength=420, font=(FONT, 10)
         ).pack(pady=15)
         button(version, "检查更新", lambda: self.updater.check(self)).pack()
-        text(version, "更新来自已配置的 HTTPS 服务。只接受签名验证通过的新版本。")
+        text(version, "默认从 GitHub Releases 获取签名版本，不向 GitHub 发送股票服务令牌。")
 
         def update():
             if self.options is not w:
