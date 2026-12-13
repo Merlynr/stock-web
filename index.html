@@ -1868,12 +1868,13 @@ var YYZ_TAG_LIST = [
             var p7 = "<a href='javascript:void(0)' id='px7' onclick='getSource(7)'>板块快讯</a>";
             var p8 = "<a href='javascript:void(0)' id='px8' onclick='getSource(8)'>异动监控</a>";
             var p9 = "<a href='javascript:void(0)' id='px9' onclick='getSource(9)'>今日推荐</a>";
+            var p10 = "<a href='javascript:void(0)' id='px10' onclick='getSource(10)'>决策集</a>";
             // ★ 标题栏采用绝对定位，确保搜索框固定在最右侧不会被左侧内容挤出屏幕
             div.innerHTML =
                 '<div style="position:relative;display:flex;align-items:center;justify-content:space-between;width:100%;height:24px;">' +
                     '<div style="display:flex;align-items:center;min-width:0;overflow:hidden;padding-right:160px;white-space:nowrap;">' +
                         '<font size="4" style="color:#ffd740;font-weight:bold;letter-spacing:2px;">游资动向</font>' +
-                        '<font size="2" style="color:#e0e0e0;">（ ' + p1 + ' ' + p3 + ' ' + p2 + ' ' + p5 + ' ' + p4 + ' ' + p6 + ' ' + p7 + ' ' + p8 + ' ' + p9 + '）</font>' +
+                        '<font size="2" style="color:#e0e0e0;">（ ' + p1 + ' ' + p3 + ' ' + p2 + ' ' + p5 + ' ' + p4 + ' ' + p6 + ' ' + p7 + ' ' + p8 + ' ' + p9 + ' ' + p10 + '）</font>' +
                         '<span class="date-bar">' +
                             '<span class="nav-btn" onclick="prev();" title="上一交易日">←</span>' +
                             '<input type="text" id="PriceDate" name="PriceDate" value="' + tt + '" ' +
@@ -2392,10 +2393,186 @@ var YYZ_TAG_LIST = [
                 div.appendChild(recWrap);
                 loadRecommendationsTab(recWrap, token);
                 appReady = true;
+            } else if (p == 10) {
+                ids = "决策集";
+                var dsWrap = document.createElement("div");
+                dsWrap.id = "决策集";
+                dsWrap.className = "fixedBox";
+                dsWrap.style.cssText = "width:100%;height:100%;display:flex;flex-direction:column;";
+                dsWrap.innerHTML = "<p style='color:#ffd740;padding:12px;'>正在聚合数据集合与买前/买中/买后三阶段目标…</p>";
+                div.appendChild(dsWrap);
+                loadDatasetTab(dsWrap, token);
+                appReady = true;
             }
             var input = document.getElementById("PriceDate");
             if (input) input.value = tt;
             div.scrollTop = 0;
+        }
+
+        function loadDatasetTab(wrap, token) {
+            var curGateFilter = "all";
+            var latestDs = null;
+            var selectedIdx = 0;
+
+            function renderAll() {
+                if (!latestDs) return;
+                var mk = latestDs.market || {};
+                var gc = latestDs.gate_counts || {};
+                var recs = latestDs.records || [];
+                var filtered = [];
+                for (var i = 0; i < recs.length; i++) {
+                    var g = (recs[i].pre_buy || {}).gate_status || "";
+                    if (curGateFilter === "all" || g === curGateFilter) filtered.push(recs[i]);
+                }
+                if (selectedIdx >= filtered.length) selectedIdx = 0;
+
+                var topBar = '<div class="sec-toolbar" style="flex-wrap:wrap;gap:8px;">' +
+                    '<span class="phase-badge" style="background:' + (mk.color || '#ffd740') + ';">大盘：' + escapeHtml(mk.label || '未知') + '</span>' +
+                    '<span style="color:#82b1ff;font-size:12px;">建议总仓位上限：<b>' + (latestDs.suggested_total_position_pct || 0) + '%</b></span>' +
+                    '<span style="color:#9e9e9e;font-size:12px;">准入 <b style="color:#ff5252;">' + (gc['准入关注'] || 0) + '</b> | 低吸 <b style="color:#ffd740;">' + (gc['仅低吸观察'] || 0) + '</b> | 回避 <b style="color:#00e676;">' + (gc['剔除回避'] || 0) + '</b></span>' +
+                    '<div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;">' +
+                        '<button class="sec-btn ' + (curGateFilter === 'all' ? 'active' : '') + '" data-gf="all">全部</button>' +
+                        '<button class="sec-btn ' + (curGateFilter === '准入关注' ? 'active' : '') + '" data-gf="准入关注">准入关注</button>' +
+                        '<button class="sec-btn ' + (curGateFilter === '仅低吸观察' ? 'active' : '') + '" data-gf="仅低吸观察">仅低吸</button>' +
+                        '<button class="sec-btn ' + (curGateFilter === '剔除回避' ? 'active' : '') + '" data-gf="剔除回避">剔除回避</button>' +
+                        '<button class="sec-btn" id="btnDsRefresh">刷新</button>' +
+                        '<a class="sec-btn" style="text-decoration:none;" href="' + PROXY_BASE + '/api/dataset/export?format=csv&date=' + encodeURIComponent(latestDs.date || tt) + '">导出 CSV</a>' +
+                        '<a class="sec-btn" style="text-decoration:none;" href="' + PROXY_BASE + '/api/dataset/export?format=json&date=' + encodeURIComponent(latestDs.date || tt) + '">导出 JSON</a>' +
+                    '</div>' +
+                '</div>';
+
+                var leftHtml = '<div style="width:58%;border-right:1px solid #1f1f1f;overflow:auto;padding:6px 10px;">';
+                if (!filtered.length) {
+                    leftHtml += '<div class="empty-detail">当前筛选条件下无标的</div>';
+                } else {
+                    leftHtml += '<table style="width:100%;font-size:12px;"><thead><tr>' +
+                        '<th>股票</th><th>买前准入</th><th>主力性质</th><th>筹码结构</th><th>买中目标(仓位/低吸/突破)</th><th>买后目标(盈1/盈2/损)</th>' +
+                        '</tr></thead><tbody>';
+                    for (var j = 0; j < filtered.length; j++) {
+                        var r = filtered[j];
+                        var pre = r.pre_buy || {};
+                        var inb = r.in_buy || {};
+                        var post = r.post_buy || {};
+                        var gs = pre.gate_status || '';
+                        var gColor = gs === '准入关注' ? '#ff5252' : (gs === '仅低吸观察' ? '#ffd740' : '#00e676');
+                        var bz = inb.low_buy_zone || [0, 0];
+                        var rowBg = (j === selectedIdx) ? 'background:#1e2633;' : '';
+                        leftHtml += '<tr class="ds-row" data-idx="' + j + '" style="cursor:pointer;' + rowBg + '">' +
+                            '<td><b style="color:#ffd740;">' + escapeHtml(r.name) + '</b><br><span style="color:#888;font-size:11px;">' + escapeHtml(r.code) + ' · ' + escapeHtml(r.industry || '-') + '</span></td>' +
+                            '<td><span style="color:' + gColor + ';font-weight:bold;">' + escapeHtml(gs) + '</span><br><span style="color:#9e9e9e;font-size:11px;">' + r.score + '分</span></td>' +
+                            '<td><span style="color:#82b1ff;">' + escapeHtml(r.main_force_type || '-') + '</span><br><span style="color:#9e9e9e;font-size:11px;">净:' + r.lhb_net_yi + '亿</span></td>' +
+                            '<td><span>' + escapeHtml(r.chip_structure || '-') + '</span><br><span style="color:#9e9e9e;font-size:11px;">利:' + r.profit_ratio + '% 集:' + r.concentration_90 + '%</span></td>' +
+                            '<td>仓 <b>' + (inb.position_pct || 0) + '%</b><br><span style="color:#ffd740;font-size:11px;">吸 ' + bz[0] + '~' + bz[1] + ' / 突 ' + (inb.breakout_price || '-') + '</span></td>' +
+                            '<td><span style="color:#ff5252;">盈1:' + (post.tp1 || '-') + ' / 盈2:' + (post.tp2 || '-') + '</span><br><span style="color:#00e676;font-size:11px;">损:' + (post.stop_loss || '-') + '</span></td>' +
+                        '</tr>';
+                    }
+                    leftHtml += '</tbody></table>';
+                }
+                leftHtml += '</div>';
+
+                var rightHtml = '<div style="width:42%;overflow:auto;padding:12px 14px;">';
+                var cur = filtered[selectedIdx];
+                if (cur) {
+                    var cPre = cur.pre_buy || {};
+                    var cIn = cur.in_buy || {};
+                    var cPost = cur.post_buy || {};
+                    var cBz = cIn.low_buy_zone || [0, 0];
+                    rightHtml += '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">' +
+                        '<div><b style="color:#ffd740;font-size:16px;">' + escapeHtml(cur.name) + ' (' + escapeHtml(cur.code) + ')</b> <span style="color:#e0e0e0;">现价 ' + cur.price + ' (' + (cur.pct >= 0 ? '+' : '') + cur.pct + '%)</span></div>' +
+                        '<div style="display:flex;gap:6px;">' +
+                            '<button class="sec-btn" id="btnDsWatch">盯盘此买卖点</button>' +
+                            '<button class="sec-btn" id="btnDsJump">明细/回测</button>' +
+                        '</div>' +
+                    '</div>';
+
+                    rightHtml += '<div class="advice-box" style="border-left-color:#ffd740;">' +
+                        '<div style="color:#ffd740;font-weight:bold;margin-bottom:4px;">一、买前评估（' + escapeHtml(cPre.gate_status || '') + '）</div>' +
+                        '<div style="color:#82b1ff;margin-bottom:4px;">主力性质：' + escapeHtml(cur.main_force_type || '') + '（' + escapeHtml(cur.main_force_desc || '') + '）</div>' +
+                        '<div style="color:#ce93d8;margin-bottom:6px;">筹码结构：' + escapeHtml(cur.chip_structure || '') + '（' + escapeHtml(cur.chip_desc || '') + '）</div>' +
+                        '<div style="display:flex;flex-wrap:wrap;gap:6px;">';
+                    var chkList = cPre.checklist || [];
+                    for (var ci = 0; ci < chkList.length; ci++) {
+                        var ck = chkList[ci];
+                        rightHtml += '<span class="news-tag ' + (ck.ok ? 'bull' : 'bear') + '">' + (ck.ok ? '✓ ' : '✗ ') + escapeHtml(ck.item + ':' + ck.text) + '</span>';
+                    }
+                    rightHtml += '</div></div>';
+
+                    rightHtml += '<div class="advice-box" style="border-left-color:#ff5252;">' +
+                        '<div style="color:#ff5252;font-weight:bold;margin-bottom:4px;">二、买中执行目标</div>' +
+                        '<div>建议仓位：<b>' + (cIn.position_pct || 0) + '%</b> | 低吸参考区间：<b>' + cBz[0] + ' ~ ' + cBz[1] + '</b> | 放量突破确认价：<b>' + (cIn.breakout_price || '-') + '</b></div>' +
+                        '<div style="color:#e0e0e0;margin-top:4px;">介入条件：' + escapeHtml(cIn.entry_condition || '') + '</div>' +
+                    '</div>';
+
+                    rightHtml += '<div class="advice-box" style="border-left-color:#00e676;">' +
+                        '<div style="color:#00e676;font-weight:bold;margin-bottom:4px;">三、买后卖出与风控目标</div>' +
+                        '<div>止盈1（减仓）：<b style="color:#ff5252;">' + (cPost.tp1 || '-') + '</b> | 止盈2（延伸）：<b style="color:#ff5252;">' + (cPost.tp2 || '-') + '</b> | 硬止损：<b style="color:#00e676;">' + (cPost.stop_loss || '-') + '</b> | 时间止损：<b>' + (cPost.time_stop_days || 5) + '日</b></div>' +
+                        '<div style="color:#b0bec5;margin-top:4px;">移动止盈：' + escapeHtml(cPost.trailing_rule || '') + '</div>' +
+                    '</div>';
+                } else {
+                    rightHtml += '<div class="empty-detail">请选择左侧股票查看三阶段买卖计划</div>';
+                }
+                rightHtml += '</div>';
+
+                wrap.innerHTML = topBar + '<div style="flex:1;display:flex;min-height:0;overflow:hidden;">' + leftHtml + rightHtml + '</div>';
+
+                var gBtns = wrap.querySelectorAll('button[data-gf]');
+                for (var gi = 0; gi < gBtns.length; gi++) {
+                    gBtns[gi].onclick = function() { curGateFilter = this.getAttribute('data-gf'); selectedIdx = 0; renderAll(); };
+                }
+                var rows = wrap.querySelectorAll('tr.ds-row');
+                for (var ri = 0; ri < rows.length; ri++) {
+                    rows[ri].onclick = function() { selectedIdx = parseInt(this.getAttribute('data-idx'), 10) || 0; renderAll(); };
+                }
+                var refBtn = document.getElementById('btnDsRefresh');
+                if (refBtn) refBtn.onclick = function() { fetchDs(true); };
+                var wBtn = document.getElementById('btnDsWatch');
+                if (wBtn && cur) {
+                    wBtn.onclick = function() {
+                        var cIn2 = cur.in_buy || {};
+                        var cPost2 = cur.post_buy || {};
+                        $.ajax({
+                            type: "post", url: PROXY_BASE + "/api/watchlist/add",
+                            contentType: "application/json; charset=utf-8",
+                            data: JSON.stringify({
+                                code: cur.code, name: cur.name,
+                                buy_zone: cIn2.low_buy_zone,
+                                take_profit: cPost2.tp1,
+                                stop_loss: cPost2.stop_loss
+                            }),
+                            dataType: "json",
+                            success: function() { showToast("已加入自选并开启买卖点盯盘"); }
+                        });
+                    };
+                }
+                var jBtn = document.getElementById('btnDsJump');
+                if (jBtn && cur) {
+                    jBtn.onclick = function() { jumpToStockPage(cur.code); };
+                }
+            }
+
+            function fetchDs(force) {
+                $.ajax({
+                    type: "get",
+                    url: PROXY_BASE + "/api/dataset?date=" + encodeURIComponent(tt) + "&force=" + (force ? "1" : "0"),
+                    dataType: "json",
+                    timeout: 30000,
+                    success: function(data) {
+                        if (token !== sourceToken) return;
+                        if (data && (data.pending || data.status === "building") && (!data.records || !data.records.length)) {
+                            wrap.innerHTML = "<p style='color:#ffd740;padding:12px;'>后台正在并发计算候选标的与三阶段目标，稍后自动刷新…</p>";
+                            setTimeout(function() { if (token === sourceToken) fetchDs(false); }, 1800);
+                            return;
+                        }
+                        latestDs = data;
+                        renderAll();
+                    },
+                    error: function() {
+                        if (token !== sourceToken) return;
+                        wrap.innerHTML = "<div class='empty-detail'>加载决策数据集失败，请确认已启动 python backend.py</div>";
+                    }
+                });
+            }
+            fetchDs(false);
         }
 
         function loadMarketTab(container, token) {

@@ -37,6 +37,7 @@ if WEB_DIR not in sys.path:
 if __name__ == "__main__":
     sys.modules["backend"] = sys.modules[__name__]
 
+import dataset_builder
 import phase_tracker
 import recommender
 import sector_snapshots
@@ -1077,15 +1078,24 @@ class AppHandler(SimpleHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         pass
 
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
     def _send_json(self, obj: Any, status: int = 200) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -1113,13 +1123,19 @@ class AppHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": "host not allowed"}, 403)
                 return
             try:
-                body = http_get_text(target, "utf-8", timeout=12.0).encode("utf-8")
+                cached_body = cache_get(f"proxy:{target}", 20.0)
+                if cached_body is None:
+                    cached_body = http_get_text(target, "utf-8", timeout=12.0).encode("utf-8")
+                    cache_set(f"proxy:{target}", cached_body)
+                body = cached_body
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
             except Exception as e:
                 self._send_json({"error": str(e)}, 502)
             return
@@ -1241,6 +1257,58 @@ class AppHandler(SimpleHTTPRequestHandler):
             force = (qs.get("force") or ["0"])[0].strip() in ("1", "true", "yes")
             try:
                 self._send_json(recommender.request_recommendations(date_str, force=force))
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if parsed.path in ("/api/dataset", "/api/dataset/export"):
+            date_str = (qs.get("date") or [datetime.now().strftime("%Y-%m-%d")])[0].strip()
+            try:
+                date_str = datetime.strptime(date_str, "%Y-%m-%d").date().isoformat()
+            except ValueError:
+                self._send_json({"error": "日期应为有效的 YYYY-MM-DD"}, 400)
+                return
+            force = (qs.get("force") or ["0"])[0].strip() in ("1", "true", "yes")
+            try:
+                recs = recommender.request_recommendations(date_str, force=force)
+                if not recs.get("list") and (recs.get("pending") or recs.get("refreshing") or recs.get("status") == "building"):
+                    if parsed.path == "/api/dataset/export":
+                        self._send_json({"error": "数据集合正在后台生成中，请稍后再试"}, 503)
+                    else:
+                        self._send_json({
+                            "status": "building",
+                            "pending": True,
+                            "refreshing": bool(recs.get("refreshing")),
+                            "date": date_str,
+                            "records": [],
+                            "count": 0,
+                        })
+                    return
+                ds = dataset_builder.build_decision_dataset(recs)
+                ds["status"] = recs.get("status", "ready")
+                ds["refreshing"] = bool(recs.get("refreshing"))
+                if parsed.path == "/api/dataset/export":
+                    fmt = (qs.get("format") or ["csv"])[0].strip().lower()
+                    if fmt == "json":
+                        body = dataset_builder.export_dataset_json(ds).encode("utf-8")
+                        ctype = "application/json; charset=utf-8"
+                        ext = "json"
+                    else:
+                        body = dataset_builder.export_dataset_csv(ds).encode("utf-8")
+                        ctype = "text/csv; charset=utf-8"
+                        ext = "csv"
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.send_header("Content-Disposition", f'attachment; filename="stock_dataset_{date_str}.{ext}"')
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        pass
+                    return
+                self._send_json(ds)
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
             return
@@ -1385,10 +1453,11 @@ class AppHandler(SimpleHTTPRequestHandler):
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    host = os.environ.get("HOST") or "127.0.0.1"
     port = get_port()
-    server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)
+    server = ThreadingHTTPServer((host, port), AppHandler)
     threading.Thread(target=_monitor_loop, daemon=True).start()
-    print(f"游资动向本地服务已启动: http://127.0.0.1:{port}/index.html")
+    print(f"游资动向本地服务已启动: http://{host}:{port}/index.html")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
