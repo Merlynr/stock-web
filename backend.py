@@ -562,7 +562,10 @@ WATCHLIST_FILE = os.path.join(WEB_DIR, "watchlist.json")
 NOTIFY_FILE = os.path.join(WEB_DIR, "notify_config.json")
 _MONITOR_LOCK = threading.RLock()
 _MONITOR_ENABLED = True
-_MONITOR_INTERVAL = 20  # 秒
+_MONITOR_INTERVAL = 100  # 秒（持仓与异动监控间隔）
+ADMITTED_NOTIFY_CACHE = os.path.join(WEB_DIR, "admitted_notified_cache.json")
+_ADMITTED_LOCK = threading.Lock()
+_LAST_ADMITTED_CHECK_TS = 0.0
 _MONITOR_LAST_SCAN = ""
 _MONITOR_POOL_ITEMS: list[dict[str, Any]] = []
 _MONITOR_ALERTS: list[dict[str, Any]] = []  # 最新在前，最多保留 80 条
@@ -1182,11 +1185,98 @@ def is_trading_session(now: datetime | None = None) -> bool:
     return bool(get_market_status(now)["trading_session"])
 
 
+def notify_new_admitted_records(ds: dict[str, Any], date_str: str = "") -> list[dict[str, Any]]:
+    """检查决策集中的『准入关注』股票，仅对当天尚未推送过的新标的发送通知。"""
+    records = ds.get("records") or []
+    if not records:
+        return []
+    day = (date_str or ds.get("date") or datetime.now(_CST).strftime("%Y-%m-%d"))[:10]
+    admitted = [r for r in records if (r.get("pre_buy") or {}).get("gate_status") == "准入关注" and r.get("code")]
+    if not admitted:
+        return []
+
+    new_alerts: list[dict[str, Any]] = []
+    now_str = datetime.now(_CST).strftime("%H:%M:%S")
+    with _ADMITTED_LOCK:
+        history: dict[str, list[str]] = {}
+        if os.path.exists(ADMITTED_NOTIFY_CACHE):
+            try:
+                with open(ADMITTED_NOTIFY_CACHE, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    history = loaded
+            except Exception:
+                history = {}
+        seen = set(str(c) for c in (history.get(day) or []))
+        added_codes: list[str] = []
+        for rec in admitted:
+            code = _norm_code(rec.get("code", ""))
+            if not code or code in seen:
+                continue
+            seen.add(code)
+            added_codes.append(code)
+            pre = rec.get("pre_buy") or {}
+            in_buy = rec.get("in_buy") or {}
+            post_sell = rec.get("post_sell") or {}
+            score = rec.get("score", 0)
+            price = float(rec.get("price") or 0)
+            pct = float(rec.get("pct") or 0)
+            detail = (
+                f"{pre.get('main_force_type', '-')}/{pre.get('chip_structure', '-')}；"
+                f"买入区 {in_buy.get('buy_low', '-')}~{in_buy.get('buy_high', '-')}，"
+                f"止盈1 {post_sell.get('tp1', '-')}，止损 {post_sell.get('stop_loss', '-')}"
+            )
+            new_alerts.append({
+                "code": code,
+                "name": rec.get("name") or code,
+                "price": price,
+                "pct": pct,
+                "vol_ratio": float(rec.get("vol_ratio") or 0),
+                "turnover": float(rec.get("turnover") or 0),
+                "sources": ["决策集·准入关注"],
+                "time": now_str,
+                "kind": "dataset_admitted",
+                "direction": "准入关注(新)",
+                "signal": f"新晋准入关注(评分 {score})",
+                "detail": detail,
+            })
+        if added_codes:
+            history[day] = sorted(seen)
+            # 仅保留最近 7 天记录
+            if len(history) > 7:
+                for old_k in sorted(history.keys())[:-7]:
+                    history.pop(old_k, None)
+            try:
+                with open(ADMITTED_NOTIFY_CACHE, "w", encoding="utf-8") as f:
+                    json.dump(history, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+
+    if new_alerts:
+        with _MONITOR_LOCK:
+            for a in new_alerts:
+                _MONITOR_ALERTS.insert(0, a)
+                dispatch_alert_notifications(a)
+            del _MONITOR_ALERTS[80:]
+    return new_alerts
+
+
 def _run_monitor_cycle(now: datetime | None = None) -> bool:
     """仅在自动监控开启且处于盘中交易时段时执行一次后台轮询扫描。"""
+    global _LAST_ADMITTED_CHECK_TS
     if not (_MONITOR_ENABLED and is_trading_session(now)):
         return False
     scan_monitor_once(force_pool=False)
+    now_ts = time.time()
+    if now_ts - _LAST_ADMITTED_CHECK_TS >= 600.0:
+        _LAST_ADMITTED_CHECK_TS = now_ts
+        try:
+            recs = recommender.get_recommendations(allow_stale=True)
+            if recs.get("status") != "building" and recs.get("items"):
+                ds = dataset_builder.build_decision_dataset(recs)
+                notify_new_admitted_records(ds, recs.get("date", ""))
+        except Exception:
+            pass
     return True
 
 
@@ -1427,6 +1517,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                         })
                     return
                 ds = dataset_builder.build_decision_dataset(recs)
+                notify_new_admitted_records(ds, date_str)
                 ds["status"] = recs.get("status", "ready")
                 ds["pending"] = bool(recs.get("pending"))
                 ds["stale"] = bool(recs.get("stale"))

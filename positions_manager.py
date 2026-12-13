@@ -156,11 +156,15 @@ def upsert_position(payload: dict[str, Any], path: str = POSITIONS_FILE) -> list
         return items
 
 
+_LAST_NOTIFIED_SNAPSHOT: dict[str, dict[str, float]] = {}
+
+
 def remove_position(code: str, path: str = POSITIONS_FILE) -> list[dict[str, Any]]:
     c = _norm_code(code)
     with _LOCK:
         items = [it for it in load_positions(path) if it["code"] != c]
         save_positions(items, path)
+        _LAST_NOTIFIED_SNAPSHOT.pop(c, None)
         return items
 
 
@@ -170,8 +174,10 @@ def evaluate_positions(
     today_str: str | None = None,
     path: str = POSITIONS_FILE,
     cooldown_secs: float = 600.0,
+    change_state: dict[str, dict[str, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """结合实时报价评估全部持仓，更新最高价并返回 (enriched_positions, new_alerts)。"""
+    state_map = _LAST_NOTIFIED_SNAPSHOT if change_state is None else change_state
     with _LOCK:
         items = load_positions(path)
         if not items:
@@ -252,6 +258,27 @@ def evaluate_positions(
                     "pos_time", "持仓卖出/风控", "时间止损到期",
                     f"已持有 {held_days} 个交易日（上限 {it['time_stop_days']} 日），当前浮盈 {pnl_pct:+.2f}% 未走强",
                 ))
+
+            # 持仓明显变化通知：浮盈亏率相对上次通知变化 >= 2.0% 或持仓最高价突破 >= 1.5%
+            prev_snap = state_map.get(code)
+            if prev_snap is None:
+                state_map[code] = {"price": price, "pnl_pct": pnl_pct, "peak_price": it["peak_price"]}
+            else:
+                pnl_delta = round(pnl_pct - prev_snap.get("pnl_pct", pnl_pct), 2)
+                prev_peak = prev_snap.get("peak_price", 0.0)
+                if abs(pnl_delta) >= 2.0:
+                    sig_name = "持仓浮盈明显走强" if pnl_delta > 0 else "持仓浮盈明显回落"
+                    triggered.append((
+                        "pos_change", "持仓异动", sig_name,
+                        f"浮盈从 {prev_snap['pnl_pct']:+.2f}% 变为 {pnl_pct:+.2f}%（变化 {pnl_delta:+.2f}%），现价 {price}",
+                    ))
+                    state_map[code] = {"price": price, "pnl_pct": pnl_pct, "peak_price": it["peak_price"]}
+                elif prev_peak > 0 and it["peak_price"] >= prev_peak * 1.015:
+                    triggered.append((
+                        "pos_new_high", "持仓异动", "持仓创阶段新高",
+                        f"最高价由 {prev_peak} 抬升至 {it['peak_price']}，当前现价 {price}（浮盈 {pnl_pct:+.2f}%）",
+                    ))
+                    state_map[code] = {"price": price, "pnl_pct": pnl_pct, "peak_price": it["peak_price"]}
 
             for kind, direction, signal, detail in triggered:
                 ckey = f"pos:{code}:{kind}"

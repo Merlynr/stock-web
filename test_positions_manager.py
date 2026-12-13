@@ -74,10 +74,32 @@ class TestPositionsManager(unittest.TestCase):
         self.assertTrue(any(a["kind"] == "pos_trailing" for a in alerts2))
 
         # 3. 触及硬止损 + 时间止损到期
-        _, alerts3 = pm.evaluate_positions({"300604": {"price": 19.0, "high": 19.5, "pct": -5.0}}, cd, today_str="2026-12-10", path=self.path)
+        _, alerts3 = pm.evaluate_positions({"300604": {"price": 19.0, "high": 19.5, "pct": -5.0}}, cd, today_str="2026-12-10", path=self.path, change_state={})
         kinds = {a["kind"] for a in alerts3}
         self.assertIn("pos_sl", kinds)
         self.assertIn("pos_time", kinds)
+
+    def test_position_significant_change_and_new_high_alerts(self):
+        pm.upsert_position({"code": "000812", "name": "陕西金叶", "buy_price": 10.0, "buy_date": "2026-12-11", "tp1": 11.0, "stop_loss": 9.0}, self.path)
+        cd = {}
+        st = {}
+        # 初次扫描建立基准，不发明显变化
+        _, a1 = pm.evaluate_positions({"000812": {"price": 10.05, "high": 10.05, "pct": 0.5}}, cd, today_str="2026-12-11", path=self.path, change_state=st)
+        self.assertEqual([a["kind"] for a in a1], [])
+
+        # 小幅波动 +1.0% 不触发
+        _, a2 = pm.evaluate_positions({"000812": {"price": 10.12, "high": 10.12, "pct": 1.2}}, cd, today_str="2026-12-11", path=self.path, change_state=st)
+        self.assertEqual([a["kind"] for a in a2], [])
+
+        # 明显走强 +2.5% 触发 pos_change
+        _, a3 = pm.evaluate_positions({"000812": {"price": 10.25, "high": 10.25, "pct": 2.5}}, cd, today_str="2026-12-11", path=self.path, change_state=st)
+        self.assertEqual([a["kind"] for a in a3], ["pos_change"])
+        self.assertEqual(a3[0]["signal"], "持仓浮盈明显走强")
+
+        # 清空冷却后，最高价突破 >= 1.5% 且浮盈变化 < 2% 触发 pos_new_high
+        cd.clear()
+        _, a4 = pm.evaluate_positions({"000812": {"price": 10.42, "high": 10.42, "pct": 4.2}}, cd, today_str="2026-12-11", path=self.path, change_state=st)
+        self.assertEqual([a["kind"] for a in a4], ["pos_new_high"])
 
 
 if __name__ == "__main__":

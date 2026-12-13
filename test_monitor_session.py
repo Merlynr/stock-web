@@ -55,7 +55,8 @@ class TestMonitorSession(unittest.TestCase):
         off_hours = datetime(2026, 12, 13, 10, 0, tzinfo=cst)
         in_hours = datetime(2026, 12, 14, 10, 0, tzinfo=cst)
 
-        with patch.object(backend, "get_cn_holidays", return_value=set(backend._BUILTIN_CN_HOLIDAYS[2026])):
+        with patch.object(backend, "get_cn_holidays", return_value=set(backend._BUILTIN_CN_HOLIDAYS[2026])), \
+             patch.object(backend.recommender, "get_recommendations", return_value={"status": "building"}):
             with patch.object(backend, "_MONITOR_ENABLED", True), patch.object(backend, "scan_monitor_once") as mock_scan:
                 self.assertFalse(backend._run_monitor_cycle(off_hours))
                 mock_scan.assert_not_called()
@@ -66,6 +67,34 @@ class TestMonitorSession(unittest.TestCase):
             with patch.object(backend, "_MONITOR_ENABLED", False), patch.object(backend, "scan_monitor_once") as mock_scan:
                 self.assertFalse(backend._run_monitor_cycle(in_hours))
                 mock_scan.assert_not_called()
+
+    def test_monitor_interval_is_100s_and_admitted_dedup(self):
+        self.assertEqual(backend._MONITOR_INTERVAL, 100)
+        ds = {
+            "date": "2026-12-13",
+            "records": [
+                {"code": "000812", "name": "陕西金叶", "price": 4.07, "pct": 10.0, "score": 82, "pre_buy": {"gate_status": "准入关注", "main_force_type": "游资主导", "chip_structure": "低位锁仓"}, "in_buy": {"buy_low": 3.85, "buy_high": 3.95}, "post_sell": {"tp1": 4.31, "stop_loss": 3.72}},
+                {"code": "300666", "name": "江丰电子", "price": 243.0, "pct": 2.66, "score": 60, "pre_buy": {"gate_status": "仅低吸观察"}},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = os.path.join(tmp, "admitted_notified_cache.json")
+            with patch.object(backend, "ADMITTED_NOTIFY_CACHE", cache_path), \
+                 patch.object(backend, "dispatch_alert_notifications") as mock_dispatch:
+                sent1 = backend.notify_new_admitted_records(ds, "2026-12-13")
+                self.assertEqual([a["code"] for a in sent1], ["000812"])
+                mock_dispatch.assert_called_once()
+
+                # 第二次传入同一只不重复推送
+                sent2 = backend.notify_new_admitted_records(ds, "2026-12-13")
+                self.assertEqual(sent2, [])
+                mock_dispatch.assert_called_once()
+
+                # 新增一只准入关注，只推送新增的
+                ds["records"].append({"code": "600126", "name": "杭钢股份", "price": 5.92, "pct": 10.04, "score": 78, "pre_buy": {"gate_status": "准入关注"}, "in_buy": {}, "post_sell": {}})
+                sent3 = backend.notify_new_admitted_records(ds, "2026-12-13")
+                self.assertEqual([a["code"] for a in sent3], ["600126"])
+                self.assertEqual(mock_dispatch.call_count, 2)
 
 
 if __name__ == "__main__":
