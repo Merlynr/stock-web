@@ -1,0 +1,67 @@
+"""Offline tests for Xiaoman. No production services are contacted."""
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from desktop_widget import pet_data as pd
+
+
+class PetTests(unittest.TestCase):
+    def test_confirm_and_expire(self):
+        store = pd.Store.__new__(pd.Store)
+        store.rows = []
+        alerts = [{"kind": "pos_tp1"}, {"kind": "pos_sl"}, {"kind": "dataset_admitted"}]
+        self.assertEqual(len(store.merge(alerts, 100)), 3)
+        self.assertFalse(store.merge(alerts, 101))
+        store.mark_normal()
+        self.assertEqual([a["kind"] for a in store.pending()], ["pos_sl", "pos_tp1"])
+        store.merge([], 101 + 86400 * 30)
+        self.assertFalse(store.rows)
+
+    def test_independent_samples(self):
+        m = pd.Mood()
+
+        def scan(n, p):
+            return m.update(
+                n,
+                [dict(code="1", shares=100, buy_price=100, current_price=p)],
+                [dict(price=10, pct=-3)],
+                [dict(code="000001", pct=-2)],
+            )
+
+        self.assertEqual(scan(1, 100), "idle")
+        self.assertEqual(scan(1, 100), "idle")
+        self.assertEqual(scan(2, 100), "watch")
+        self.assertEqual(scan(3, 99), "watch")
+        self.assertEqual(scan(4, 99), "eat")
+        self.assertEqual(scan(5, 102), "eat")
+        self.assertEqual(scan(6, 102), "jump")
+
+    def test_no_partial_portfolio(self):
+        self.assertIsNone(pd.portfolio([dict(current_price=0)]))
+        self.assertIsNone(pd.portfolio([]))
+
+    def test_token_restrictions(self):
+        with self.assertRaises(ValueError):
+            pd.fetch("http://127.0.0.1", ["id", "secret"], "/")
+        with self.assertRaises(ValueError):
+            pd.address("https://user:pass@host")
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
+    def test_vault(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Xiaoman.json"
+            s = pd.Store(path)
+            s.auth = ["id", "test-secret"]
+            s.merge([dict(kind="pos_sl", detail="test-detail", event_ts=time.time())])
+            s.save()
+            raw = path.read_text()
+            self.assertNotIn("test-secret", raw)
+            self.assertNotIn("test-detail", raw)
+            self.assertEqual(pd.Store(path).pending()[0]["detail"], "test-detail")
+            path.write_text(json.dumps(dict(json.loads(raw), server="https://example.org")))
+            self.assertEqual(pd.Store(path).auth, ["", ""])
+            self.assertEqual(list(Path(tmp).iterdir()), [path])

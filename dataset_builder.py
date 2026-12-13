@@ -26,7 +26,7 @@ def classify_main_force(lhb: dict[str, Any]) -> tuple[str, str]:
     net_yi = float(lhb.get("net_buy_yi") or 0.0)
     jg_cnt = int(lhb.get("jg_count") or 0)
     lasa_cnt = int(lhb.get("lasa_count") or 0)
-    famous_cnt = int(lhb.get("famous_count") or 0)
+    famous_cnt = int(lhb.get("famous_count") or len(lhb.get("hot_seats") or []))
 
     if net_yi < -0.2 and (lasa_cnt >= 2 or (jg_cnt == 0 and famous_cnt == 0)):
         return "主力兑现撤离", f"龙虎榜净卖出 {net_yi:.2f} 亿，谨防高位接盘"

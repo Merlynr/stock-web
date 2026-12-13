@@ -1,0 +1,230 @@
+"""小满的数据层。持久数据只写入 EXE 旁边的一个 JSON。"""
+
+import base64
+import ctypes as ct
+import json
+import os
+import sys
+import tempfile
+import time
+import zlib
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib import error, parse, request
+
+CST = timezone(timedelta(hours=8))
+HOME = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+DEFAULT = dict(
+    server="https://stock.taiche.eu.org",
+    privacy=True,
+    sound=True,
+    x=None,
+    y=None,
+    poll_seconds=30,
+    rest_seconds=120,
+)
+IMPORTANT = {"pos_sl", "pos_time", "pos_tp1", "pos_tp2", "pos_trailing", "price_sl", "price_tp"}
+RISK = {"pos_sl", "pos_time", "price_sl", "broken_limit", "pullback"}
+
+
+class Blob(ct.Structure):
+    _fields_ = [("size", ct.c_uint32), ("data", ct.c_void_p)]
+
+
+def protect(raw, decrypt=False):
+    """Windows DPAPI, bound to the current Windows account."""
+    buf = ct.create_string_buffer(raw)
+    source = Blob(len(raw), ct.addressof(buf))
+    result = Blob()
+    api = ct.windll.crypt32
+    fn = api.CryptUnprotectData if decrypt else api.CryptProtectData
+    if not fn(ct.byref(source), None, None, None, None, 1, ct.byref(result)):
+        raise ct.WinError()
+    try:
+        return ct.string_at(result.data, result.size)
+    finally:
+        ct.windll.kernel32.LocalFree(ct.c_void_p(result.data))
+
+
+def address(value):
+    value = value.strip().rstrip("/")
+    u = parse.urlsplit(value)
+    if (
+        u.scheme not in ("http", "https")
+        or not u.hostname
+        or u.username is not None
+        or u.query
+        or u.fragment
+        or u.path
+        or u.port == 0
+    ):
+        raise ValueError("地址格式应为 https://域名 或 http://主机:端口")
+    return value
+
+
+def category(a):
+    kind = a.get("kind", "")
+    if kind.startswith("pos_"):
+        return "持仓"
+    if kind == "dataset_admitted":
+        return "推荐"
+    if kind.startswith("price_"):
+        return "自选"
+    if kind == "market":
+        return "大盘"
+    return "异动"
+
+
+def urgent(a):
+    return a.get("kind") in IMPORTANT
+
+
+def rank(a):
+    return (a["kind"] not in RISK, not urgent(a), -a["received"])
+
+
+class Store:
+    def __init__(self, path=None):
+        self.path = path or HOME / "Xiaoman.json"
+        self.cfg = DEFAULT.copy()
+        self.auth = ["", ""]
+        self.rows = []
+        if self.path.exists():
+            obj = json.loads(self.path.read_text("utf-8-sig"))
+            self.cfg.update({k: obj[k] for k in DEFAULT if k in obj})
+            self.cfg["server"] = address(self.cfg["server"])
+            for k in ("poll_seconds", "rest_seconds"):
+                self.cfg[k] = max(15, min(3600, int(self.cfg[k])))
+            if obj.get("protected"):
+                vault = json.loads(zlib.decompress(protect(base64.b64decode(obj["protected"]), True)))
+                if vault["server"] == self.cfg["server"]:
+                    self.auth = vault["auth"]
+                    self.rows = vault["rows"]
+        self.merge([])
+        self.save()
+
+    def save(self):
+        payload = dict(server=self.cfg["server"], auth=self.auth, rows=self.rows)
+        data = zlib.compress(json.dumps(payload, ensure_ascii=False).encode())
+        enc = base64.b64encode(protect(data)).decode()
+        text = json.dumps(dict(self.cfg, protected=enc), ensure_ascii=False, indent=2)
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            try:
+                f.write(text.encode())
+                f.flush()
+            except OSError:
+                f.close()
+                tmp.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def merge(self, alerts, now=None):
+        now = now or time.time()
+        self.rows = [a for a in self.rows if now - a["received"] < 30 * 86400]
+        keys = {a["id"] for a in self.rows}
+        new = []
+        for a in alerts:
+            ts = float(a.get("event_ts") or now)
+            if now - ts >= 30 * 86400:
+                continue
+            key = "|".join(
+                str(a.get(k, "")) for k in ("event_ts", "code", "kind", "time", "signal", "detail")
+            )
+            if key in keys:
+                continue
+            keys.add(key)
+            stamp = datetime.fromtimestamp(ts, CST)
+            row = dict(
+                a, id=key, received=ts, read=False, kind=a.get("kind", ""), date=stamp.strftime("%Y-%m-%d")
+            )
+            if a.get("event_ts"):
+                row["time"] = stamp.strftime("%H:%M:%S")
+            new.append(row)
+        self.rows = sorted(new + self.rows, key=lambda a: -a["received"])
+        return sorted(new, key=rank)
+
+    def pending(self):
+        return sorted((a for a in self.rows if urgent(a) and not a["read"]), key=rank)
+
+    def mark_normal(self):
+        for a in self.rows:
+            if not urgent(a):
+                a["read"] = True
+
+
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def fetch(server, auth, path, post=False):
+    headers = {"User-Agent": "Xiaoman/1.0", "Accept": "application/json"}
+    if any(auth):
+        if not all(auth) or not server.startswith("https://"):
+            raise ValueError("服务令牌需完整填写并使用 HTTPS")
+        headers.update({"CF-Access-Client-Id": auth[0], "CF-Access-Client-Secret": auth[1]})
+    if post:
+        headers["Content-Type"] = "application/json"
+    req = request.Request(server + path, data=b'{"force_pool":true}' if post else None, headers=headers)
+    try:
+        with request.build_opener(NoRedirect()).open(req, timeout=10) as res:
+            if "json" not in res.headers.get_content_type():
+                raise ValueError("返回了网页，请检查登录和地址")
+            obj = json.load(res)
+            if not isinstance(obj, dict) or obj.get("error"):
+                raise ValueError("服务返回异常")
+            return obj
+    except error.HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308, 401, 403):
+            raise ValueError("需要授权，右键打开连接设置") from exc
+        raise ValueError(f"服务异常 HTTP {exc.code}") from exc
+
+
+def portfolio(rows):
+    valid = [
+        p
+        for p in rows
+        if p.get("current_price", 0) > 0 and p.get("shares", 0) > 0 and p.get("buy_price", 0) > 0
+    ]
+    if not valid or len(valid) != len(rows):
+        return None
+    cost = sum(p["shares"] * p["buy_price"] for p in valid)
+    value = sum(p["shares"] * p["current_price"] for p in valid)
+    return value - cost, (value / cost - 1) * 100
+
+
+class Mood:
+    def __init__(self):
+        self.samples = []
+        self.mode = self.candidate = "idle"
+        self.count = 0
+        self.last = None
+
+    def update(self, scan, positions, watch, indices):
+        if not scan or scan == self.last:
+            return self.mode
+        self.last = scan
+        total = portfolio(positions)
+        basket = tuple(sorted((p["code"], p["shares"], p["buy_price"]) for p in positions)) if total else ()
+        if self.samples and basket != self.samples[-1][0]:
+            self.samples.clear()
+        self.samples = (self.samples + [(basket, total[1] if total else None)])[-4:]
+        delta = total[1] - self.samples[0][1] if total else 0
+        mode = "idle"
+        if delta <= -0.3:
+            mode = "eat"
+        elif delta >= 0.3:
+            mode = "jump"
+        elif any(w.get("price", 0) > 0 and w.get("pct", 0) <= -2 for w in watch):
+            mode = "watch"
+        elif any(i.get("code") == "000001" and i.get("pct", 0) <= -1 for i in indices):
+            mode = "market"
+        self.count = self.count + 1 if self.candidate == mode else 1
+        self.candidate = mode
+        if self.count >= 2:
+            self.mode = mode
+        return self.mode

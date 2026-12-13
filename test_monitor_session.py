@@ -56,7 +56,7 @@ class TestMonitorSession(unittest.TestCase):
         in_hours = datetime(2026, 12, 14, 10, 0, tzinfo=cst)
 
         with patch.object(backend, "get_cn_holidays", return_value=set(backend._BUILTIN_CN_HOLIDAYS[2026])), \
-             patch.object(backend.recommender, "get_recommendations", return_value={"status": "building"}):
+             patch.object(backend.recommender, "request_recommendations", return_value={"status": "building"}):
             with patch.object(backend, "_MONITOR_ENABLED", True), patch.object(backend, "scan_monitor_once") as mock_scan:
                 self.assertFalse(backend._run_monitor_cycle(off_hours))
                 mock_scan.assert_not_called()
@@ -95,6 +95,31 @@ class TestMonitorSession(unittest.TestCase):
                 sent3 = backend.notify_new_admitted_records(ds, "2026-12-13")
                 self.assertEqual([a["code"] for a in sent3], ["600126"])
                 self.assertEqual(mock_dispatch.call_count, 2)
+
+    def test_pet_read_does_not_consume_cooldown(self):
+        handler = object.__new__(backend.AppHandler)
+        handler.path = "/api/positions"
+        handler._send_json = lambda data: None
+        with patch.object(backend.positions_manager, "load_positions", return_value=[]), \
+             patch.object(backend.positions_manager, "load_trade_reviews", return_value=[]), \
+             patch.object(backend.positions_manager, "evaluate_positions", return_value=([], [])) as evaluate:
+            handler.do_GET()
+            self.assertIsNot(evaluate.call_args.args[1], backend._ALERT_COOLDOWN)
+            self.assertEqual(evaluate.call_args.kwargs["change_state"], {})
+
+    def test_pet_admitted_payload(self):
+        ds = {"records": [{"code":"600001","main_force_type":"游资","chip_structure":"集中",
+              "pre_buy":{"gate_status":"准入关注"}, "in_buy":{"low_buy_zone":[12,13]},
+              "post_buy":{"tp1":15,"stop_loss":10}}]}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(backend, "ADMITTED_NOTIFY_CACHE", os.path.join(tmp,"test.json")), \
+             patch.object(backend, "_MONITOR_ALERTS", []), \
+             patch.object(backend, "dispatch_alert_notifications"):
+            alert = backend.notify_new_admitted_records(ds)[0]
+            self.assertGreater(alert["event_ts"], 0)
+            self.assertIn("游资/集中", alert["detail"])
+            self.assertIn("12~13", alert["detail"])
+            self.assertIn("止损 10", alert["detail"])
 
     def test_tg_insecure_ssl_and_discover_chat_id(self):
         self.assertIsNone(backend._tg_ssl_context({"tg_insecure_ssl": False}))

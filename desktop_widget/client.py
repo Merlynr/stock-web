@@ -1,0 +1,749 @@
+"""小满 Windows 客户端。网络线程只通过队列向 Tk 主线程交付结果。"""
+
+import ctypes
+import hashlib
+import queue
+import threading
+import time
+import tkinter as tk
+import webbrowser
+import winsound
+from datetime import datetime
+from tkinter import messagebox
+
+from pet_data import (
+    CST,
+    HOME,
+    RISK,
+    Mood,
+    Store,
+    address,
+    category,
+    fetch,
+    portfolio,
+    urgent,
+)
+from xiaoman import INK, MILK, MODES, Pet
+
+RED = "#ad3521"
+GOLD = "#ffd273"
+PAPER = "#fff7e4"
+GREEN = "#33634b"
+FONT = "Microsoft YaHei UI"
+
+
+def label(parent, text, fg=INK, size=10, **kw):
+    return tk.Label(parent, text=text, fg=fg, bg=parent["bg"], font=(FONT, size, "bold"), **kw)
+
+
+def button(parent, text, cmd, bg=GOLD):
+    return tk.Button(
+        parent,
+        text=text,
+        command=cmd,
+        bg=bg,
+        fg=INK,
+        relief="flat",
+        activebackground="#f5b845",
+        cursor="hand2",
+        font=(FONT, 9, "bold"),
+        padx=6,
+        pady=4,
+    )
+
+
+def bar(parent):
+    row = tk.Frame(parent, bg=parent["bg"])
+    row.pack(fill="x", padx=10, pady=4)
+    return row
+
+
+class Client(Pet):
+    def __init__(self, root, store):
+        self.store = store
+        self.cfg = store.cfg
+        self.center = self.settings = self.detail = None
+        self.trading = self.paused = False
+        self.sample = None
+        self.error = "正在连接…"
+        self.scan = self.status = ""
+        self.positions, self.watch, self.indices = [], [], []
+        self.mood = Mood()
+        self.mode = "bell" if self.store.pending() else "idle"
+        self.risk_until = 0
+        self.frame = 0
+        self.cache = {}
+        self.snooze = False
+        self.click = self.hide = None
+        self.target = None
+        self.jobs = queue.Queue()
+        self.generation = 0
+        self.busy = set()
+        self.next_poll = self.next_market = 0
+        self.market_error = self.pos_error = ""
+        self.root = root
+        root.title("小满 · 像素小金牛")
+        root.overrideredirect(True)
+        key = "#ff00ff"
+        root.attributes("-topmost", True, "-transparentcolor", key)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        x, y = self.cfg["x"], self.cfg["y"]
+        if not isinstance(x, int) or not 0 <= x <= sw - 240:
+            x = max(0, sw - 300)
+        if not isinstance(y, int) or not 0 <= y <= sh - 260:
+            y = max(0, sh - 335)
+        root.geometry(f"264x258+{x}+{y}")
+        c = self.canvas = tk.Canvas(root, width=264, height=258, bg=key, highlightthickness=0)
+        c.pack()
+        self.sprite = c.create_image(132, 153)
+        c.create_rectangle(4, 2, 260, 52, fill=MILK, outline=INK, width=2, tags="tip")
+        c.create_polygon(112, 51, 122, 61, 132, 51, fill=MILK, outline=INK, tags="tip")
+        self.header = c.create_text(132, 15, font=(FONT, 9, "bold"), fill=RED, tags="tip")
+        self.message = c.create_text(132, 36, font=(FONT, 9), fill=INK, tags="tip")
+        c.create_oval(222, 64, 258, 94, fill=RED, outline=MILK, width=2, tags="badge")
+        self.number = c.create_text(240, 79, font=(FONT, 9, "bold"), fill="white", tags="badge")
+        c.bind("<Button-3>", self.popup)
+        c.bind("<Button-1>", self.press)
+        c.bind("<B1-Motion>", self.drag)
+        c.bind("<ButtonRelease-1>", self.release)
+        c.bind("<Double-Button-1>", self.double)
+        c.bind("<Enter>", lambda e: self.summary() if not self.target and not self.snooze else None)
+        root.protocol("WM_DELETE_WINDOW", self.exit)
+        self.badge()
+        self.summary()
+        self.tick()
+        self.pump()
+
+    def save(self):
+        try:
+            self.store.save()
+        except OSError:
+            messagebox.showerror("小满", "配置保存失败，请检查文件夹写入权限和磁盘空间。", parent=self.root)
+
+    def exit(self):
+        self.save()
+        self.root.destroy()
+
+    def press(self, e):
+        self.skip = False
+        super().press(e)
+
+    def release(self, e):
+        if self.skip:
+            return
+        if self.moved:
+            self.cfg.update(x=self.root.winfo_x(), y=self.root.winfo_y())
+            self.save()
+        elif e.y < 60 and self.canvas.itemcget("tip", "state") != "hidden":
+            if self.target:
+                self.show_detail(self.target)
+            elif self.error:
+                self.configure()
+            else:
+                self.open_center()
+        elif e.x > 220 and e.y < 95:
+            self.open_center()
+        else:
+            self.click = self.root.after(260, self.summary)
+
+    def double(self, e):
+        super().press(e)
+        self.skip = True
+        if self.click:
+            self.root.after_cancel(self.click)
+        if self.center:
+            self.close("center")
+        else:
+            self.open_center()
+
+    def popup(self, e):
+        menu = tk.Menu(self.root, tearoff=False, font=(FONT, 10))
+        for title, cmd in [
+            ("小满的情报站", self.open_center),
+            ("连接设置", self.configure),
+            ("唤醒" if self.snooze else "休眠（仍接收重要消息）", self.sleep),
+            ("开启声音" if not self.cfg["sound"] else "静音", lambda: self.toggle("sound")),
+            ("显示金额" if self.cfg["privacy"] else "隐藏金额", lambda: self.toggle("privacy")),
+            ("立即刷新", self.refresh),
+            ("退出小满", lambda: self.root.after_idle(self.exit)),
+        ]:
+            menu.add_command(label=title, command=cmd)
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            try:
+                menu.destroy()
+            except tk.TclError:
+                pass
+
+    def refresh(self):
+        self.next_poll = self.next_market = 0
+
+    def toggle(self, key):
+        self.cfg[key] = not self.cfg[key]
+        self.save()
+        if self.detail:
+            self.close("detail")
+        self.render()
+        self.summary()
+
+    def sleep(self):
+        self.snooze = not self.snooze
+        self.summary()
+
+    def tick(self):
+        if self.risk_until and time.monotonic() >= self.risk_until:
+            self.risk_until = 0
+            self.update_mood()
+        mode = "nap" if self.snooze and self.mode != "bell" else self.mode
+        # Celebration lasts two jumps. Keep the portfolio summary available.
+        if mode == "jump" and self.frame >= 32:
+            mode = "idle"
+        key = mode, self.frame % 32
+        if key not in self.cache:
+            from PIL import ImageTk
+            from xiaoman import draw_pet
+
+            self.cache[key] = ImageTk.PhotoImage(draw_pet(mode, key[1] / 16), master=self.root)
+        self.canvas.itemconfigure(self.sprite, image=self.cache[key])
+        self.frame += 1
+        self.root.after(63, self.tick)
+
+    def badge(self):
+        count = sum(not a["read"] for a in self.store.rows)
+        self.canvas.itemconfigure("badge", state="normal" if count else "hidden")
+        self.canvas.itemconfigure(self.number, text=str(count) if count < 100 else "99+")
+
+    def bubble(self, title, msg, target=None, sticky=False):
+        if self.hide:
+            self.root.after_cancel(self.hide)
+            self.hide = None
+        self.target = target
+        self.canvas.itemconfigure("tip", state="normal")
+        for item, text in ((self.header, title), (self.message, msg)):
+            self.canvas.itemconfigure(item, text=text)
+            while len(text) > 2 and self.canvas.bbox(item)[2] - self.canvas.bbox(item)[0] > 245:
+                text = text[:-1]
+                self.canvas.itemconfigure(item, text=text + "…")
+        if not sticky:
+            self.hide = self.root.after(6500, self.hide_tip)
+
+    def hide_tip(self):
+        self.hide = None
+        self.target = None
+        self.canvas.itemconfigure("tip", state="hidden")
+
+    def totals(self):
+        if self.pos_error:
+            return self.pos_error
+        if not self.positions:
+            return "暂无持仓"
+        total = portfolio(self.positions)
+        if not total:
+            return "持仓报价不完整"
+        money = "" if self.cfg["privacy"] else f"  {total[0]:+,.2f} 元"
+        return f"持仓浮盈亏 {total[1]:+.2f}%{money}"
+
+    def summary(self):
+        pending = self.store.pending()
+        if pending:
+            self.alert_tip(pending[0])
+        elif self.error:
+            self.bubble("小满 · 连接状态", self.error, sticky=True)
+        elif self.snooze:
+            self.hide_tip()
+        else:
+            if self.mode in ("eat", "watch", "market", "jump"):
+                self.bubble(MODES[self.mode][0] + " · " + self.scan, self.totals())
+            else:
+                self.bubble(self.status + " · " + self.scan, self.totals())
+
+    def alert_tip(self, a):
+        self.bubble(
+            ("待确认" if urgent(a) else category(a)) + " · " + a.get("name", ""),
+            a.get("signal", "点击查看详情") + "  ›",
+            a,
+            urgent(a),
+        )
+
+    def launch(self, kind):
+        if kind in self.busy:
+            return
+        self.busy.add(kind)
+        gen = self.generation
+        base, auth = self.cfg["server"], list(self.store.auth)
+
+        def work():
+            try:
+                path = {
+                    "state": "/api/monitor/state?pet=1",
+                    "position": "/api/positions",
+                    "market": "/api/market/overview",
+                    "scan": "/api/monitor/scan",
+                }[kind]
+                data = fetch(base, auth, path, kind == "scan")
+                required = {"state": "alerts", "position": "list", "market": "indices"}.get(kind)
+                if required and not isinstance(data.get(required), list):
+                    raise ValueError("接口字段不完整")
+                self.jobs.put((gen, kind, data, ""))
+            except Exception as ex:
+                msg = str(ex) if type(ex) == ValueError else "连接失败，请检查地址或网络"
+                self.jobs.put((gen, kind, {}, msg))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def pump(self):
+        try:
+            while not self.jobs.empty():
+                gen, kind, data, msg = self.jobs.get_nowait()
+                if gen != self.generation:
+                    continue
+                self.busy.discard(kind)
+                self.receive(kind, data, msg)
+            if time.monotonic() >= self.next_poll:
+                self.launch("state")
+        except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError):
+            self.error = "数据格式异常，请检查服务版本"
+            self.next_poll = time.monotonic() + 30
+            self.summary()
+        finally:
+            self.root.after(250, self.pump)
+
+    def receive(self, kind, data, msg):
+        now = time.monotonic()
+        if kind == "scan":
+            self.refresh()
+            if msg:
+                messagebox.showwarning("扫描失败", msg, parent=self.center or self.root)
+            return
+        if kind == "market":
+            self.market_error = "指数暂不可用" if msg or not data.get("indices") else ""
+            self.indices = data.get("indices", [])
+            sh = next((q for q in self.indices if q.get("code") == "000001"), None)
+            if self.trading and not self.error and sh and sh.get("pct", 0) <= -1:
+                today = datetime.now(CST).date().isoformat()
+                if not any(a["kind"] == "market" and a["date"] == today for a in self.store.rows):
+                    self.ingest(
+                        [
+                            dict(
+                                kind="market",
+                                event_ts=time.time(),
+                                name="上证指数",
+                                signal="大盘走弱",
+                                pct=sh["pct"],
+                                detail="上证指数日涨跌幅达到或低于 -1%",
+                            )
+                        ]
+                    )
+            self.next_market = now + (120 if self.trading else 600)
+        elif kind == "position":
+            self.pos_error = "持仓暂不可用" if msg else ""
+            self.positions = data.get("list", [])
+            self.update_mood()
+        else:
+            previous_error = self.error
+            self.error = msg
+            self.next_poll = now + self.cfg["poll_seconds"]
+            if msg:
+                self.next_poll = now + max(60, self.cfg["poll_seconds"])
+                self.mode = "bell" if self.store.pending() else "offline"
+                self.summary()
+                self.render()
+                return
+            if not self.trading and data.get("trading_session"):
+                self.next_market = 0
+            self.trading = bool(data.get("trading_session"))
+            self.status = data.get("market_status") or ("盘中" if self.trading else "休市")
+            self.scan = data.get("last_scan") or "等待扫描"
+            snap = data.get("pet_scan") or {}
+            self.sample = snap.get("ts") or data.get("last_scan")
+            self.paused = not data.get("enabled", True)
+            if self.paused:
+                self.status = "自动监控已关闭"
+            if not self.trading:
+                self.next_poll = now + self.cfg["rest_seconds"]
+            if now >= self.next_market:
+                self.launch("market")
+            quotes = {q["code"]: q for q in data.get("pool", [])}
+            self.watch = [dict(w, **quotes.get(w["code"], {})) for w in data.get("watchlist", [])]
+            if snap and time.time() - snap["ts"] < 240:
+                self.positions = snap["positions"]
+                self.pos_error = ""
+            else:
+                self.launch("position")
+            self.ingest(data["alerts"], bool(previous_error))
+        self.render()
+
+    def ingest(self, alerts, reconnected=False):
+        before = len(self.store.rows)
+        new = self.store.merge(alerts)
+        if any(a["kind"] in RISK and not urgent(a) and time.time() - a["received"] < 180 for a in new):
+            self.risk_until = time.monotonic() + 6.5
+        if new or before != len(self.store.rows):
+            self.save()
+        self.badge()
+        self.update_mood()
+        if self.store.pending() or reconnected or before > len(self.store.rows):
+            self.summary()
+        if new and not self.snooze and not self.store.pending():
+            self.alert_tip(new[0])
+        if new and self.cfg["sound"] and (not self.snooze or any(map(urgent, new))):
+            winsound.MessageBeep()
+
+    def update_mood(self):
+        pending = self.store.pending()
+        if pending or self.risk_until:
+            mode = "bell"
+        elif self.error:
+            mode = "offline"
+        elif not self.trading:
+            mode = "nap"
+            self.mood = Mood()
+        elif self.paused:
+            mode = "idle"
+        elif self.sample and isinstance(self.sample, (int, float)) and time.time() - self.sample > 300:
+            mode = "offline"
+            self.status = "扫描数据已过期"
+        elif "position" in self.busy:
+            return
+        elif self.pos_error:
+            mode = "offline"
+        else:
+            mode = self.mood.update(self.sample, self.positions, self.watch, self.indices)
+        if mode != self.mode:
+            self.frame = 0
+            if mode in ("jump", "eat", "market", "watch") and not self.snooze and not self.target:
+                self.bubble(MODES[mode][0], MODES[mode][1])
+        self.mode = mode
+
+    def close(self, which):
+        win = getattr(self, which)
+        if win:
+            win.destroy()
+            setattr(self, which, None)
+
+    def window(self, which, title, width, height):
+        self.close(which)
+        w = tk.Toplevel(self.root, bg=PAPER)
+        setattr(self, which, w)
+        w.title(title)
+        w.attributes("-topmost", True)
+        w.protocol("WM_DELETE_WINDOW", lambda: self.close(which))
+        w.bind("<Escape>", lambda e: self.close(which))
+        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        x = x - width - 10 if x > width + 10 else min(x + 260, sw - width - 20)
+        y = min(y + 215 - height, sh - height - 80)
+        w.geometry(f"{width}x{height}+{max(0, x)}+{max(32, y)}")
+        w.focus_force()
+        return w
+
+    def configure(self):
+        w = self.window("settings", "小满 · 连接设置", 465, 375)
+        label(w, "连接到你的股票监控服务", size=13).pack(pady=10)
+        fields = []
+        for title, value in zip(
+            ("服务地址", "Client ID", "Client Secret"), [self.cfg["server"], *self.store.auth]
+        ):
+            row = bar(w)
+            label(row, title, width=12, anchor="w").pack(side="left")
+            f = tk.Entry(row, font=(FONT, 10), show="*" if fields else "")
+            f.insert(0, value)
+            f.pack(fill="x", expand=True, pady=4)
+            fields.append(f)
+        label(
+            w,
+            "Cloudflare Access 站点需填写已获授权的服务令牌。\n直连服务请清空两个令牌字段。\n令牌和历史仅限当前 Windows 账户读取。",
+            GREEN,
+            9,
+            justify="left",
+        ).pack(pady=6)
+
+        def apply():
+            try:
+                server = address(fields[0].get())
+                auth = [f.get().strip() for f in fields[1:]]
+                if any(auth) and (not all(auth) or not server.startswith("https://")):
+                    raise ValueError("令牌需完整填写并使用 HTTPS")
+                changed = server != self.cfg["server"]
+                if changed and any(auth) and any(a and a == b for a, b in zip(auth, self.store.auth)):
+                    raise ValueError("更换服务地址时请先清空原令牌")
+            except ValueError as ex:
+                messagebox.showerror("无法保存", str(ex), parent=w)
+                return
+            if changed:
+                if self.store.rows and not messagebox.askyesno(
+                    "切换服务", "切换地址会清空旧服务的本地消息记录，继续吗？", parent=w
+                ):
+                    return
+                self.store.rows.clear()
+                self.close("detail")
+                self.close("center")
+                self.positions, self.indices, self.watch = [], [], []
+                self.mood = Mood()
+                self.badge()
+            self.cfg["server"] = server
+            self.store.auth = auth
+            self.save()
+            self.generation += 1
+            self.busy.clear()
+            self.close("settings")
+            self.error = "正在连接…"
+            self.summary()
+            self.refresh()
+
+        button(w, "保存并连接", apply).pack(pady=8)
+
+    def website(self, code=""):
+        webbrowser.open(self.cfg["server"] + "/" + ("?code=" + code if code.isdigit() else ""))
+
+    def open_center(self):
+        if self.center:
+            self.center.deiconify()
+            self.center.lift()
+            return
+        w = self.window("center", "小满 · 情报站", 550, 530)
+        head = bar(w)
+        label(head, "小满的情报站", size=14).pack(side="left")
+        for title, cmd in [
+            ("设置", self.configure),
+            ("扫描", lambda: self.launch("scan")),
+            ("打开网站", self.website),
+        ]:
+            button(head, title, cmd).pack(side="right", padx=2)
+        self.info = label(w, "", size=10, anchor="w")
+        self.info.pack(fill="x", padx=12, pady=4)
+        nav = bar(w)
+        self.page = "消息"
+        self.tabs = {}
+        for name in ("消息", "我的持仓", "自选股", "大盘"):
+            b = button(nav, name, lambda n=name: self.change_page(n))
+            b.pack(side="left", padx=2, expand=True, fill="x")
+            self.tabs[name] = b
+        self.filters = bar(w)
+        self.category = tk.StringVar(w, "全部")
+        self.period = tk.StringVar(w, "近30天")
+        for var, values in [
+            (self.category, ("全部", "持仓", "推荐", "异动", "自选", "大盘")),
+            (self.period, ("近30天", "今日", "未读", "待确认")),
+        ]:
+            m = tk.OptionMenu(self.filters, var, *values, command=lambda _: self.render())
+            m.config(bg=MILK, relief="flat", font=(FONT, 9), width=7)
+            m.pack(side="left")
+        button(self.filters, "普通消息全部已读", self.mark_all).pack(side="right")
+        self.foot = label(w, "单击查看详情  ·  止盈止损须单独确认", GREEN, 9)
+        self.foot.pack(side="bottom", pady=7)
+        area = bar(w)
+        area.pack_configure(expand=True, fill="both")
+        scroll = tk.Scrollbar(area)
+        scroll.pack(side="right", fill="y")
+        self.listbox = tk.Listbox(
+            area,
+            bg="#fffdf6",
+            fg=INK,
+            selectbackground="#f6cd83",
+            selectforeground=INK,
+            font=(FONT, 10),
+            relief="flat",
+            highlightthickness=1,
+            yscrollcommand=scroll.set,
+        )
+        scroll.configure(command=self.listbox.yview)
+        self.listbox.pack(fill="both", expand=True)
+        self.listbox.bind("<ButtonRelease-1>", self.select)
+        self.listbox.bind("<Return>", self.select)
+        self.render()
+
+    def change_page(self, page):
+        self.page = page
+        if page != "消息":
+            self.filters.pack_forget()
+        else:
+            self.filters.pack(fill="x", padx=10, pady=4, before=self.foot)
+        self.render()
+        self.listbox.yview_moveto(0)
+
+    def mark_all(self):
+        self.store.mark_normal()
+        self.changed()
+
+    def changed(self):
+        self.save()
+        self.badge()
+        self.update_mood()
+        self.summary()
+        self.render()
+
+    def render(self):
+        if not self.center:
+            return
+        for name, b in self.tabs.items():
+            b.config(bg=GOLD if self.page == name else MILK)
+        status = self.error + " · 以下为缓存" if self.error else f"{self.status}  ·  扫描 {self.scan}"
+        day = ""
+        if (
+            self.positions
+            and not self.cfg["privacy"]
+            and all(p.get("current_price", 0) > 0 and p.get("day_pct", -100) > -100 for p in self.positions)
+        ):
+            # Estimate for current shares only. No intraday executions are available.
+            amount = sum(
+                p["shares"] * p["current_price"] * p["day_pct"] / (100 + p["day_pct"])
+                for p in self.positions
+            )
+            day = f"   今日估算 {amount:+,.2f} 元"
+        self.info.config(text=status + "\n" + self.totals() + day, fg=RED if self.error else GREEN)
+        lb = self.listbox
+        offset = lb.yview()[0]
+        lb.delete(0, "end")
+        self.display = []
+        if self.page == "消息":
+            today = datetime.now(CST).date().isoformat()
+            for a in self.store.rows:
+                cat, period = self.category.get(), self.period.get()
+                if cat not in ("全部", category(a)) and not (
+                    cat == "自选" and "自选" in a.get("sources", [])
+                ):
+                    continue
+                if period == "今日" and today != a["date"]:
+                    continue
+                if period in ("未读", "待确认") and a["read"] or period == "待确认" and not urgent(a):
+                    continue
+                self.display.append(a)
+                flag = "已读" if a["read"] else "确认!" if urgent(a) else "未读"
+                lb.insert(
+                    "end",
+                    f" {flag}  {a['date'][5:]} {a.get('time', '')}  {category(a)}  {a.get('name', '')}  {a.get('signal', '')}",
+                )
+                if not a["read"]:
+                    lb.itemconfig("end", fg=RED if urgent(a) else GREEN)
+        else:
+            for q in {"我的持仓": self.positions, "自选股": self.watch, "大盘": self.indices}[self.page]:
+                self.display.append(q)
+                is_pos = self.page == "我的持仓"
+                price = q.get("current_price" if is_pos else "price") or 0
+                pct = q.get("day_pct" if is_pos else "pct") or 0
+                value = f"{price:.2f}   今日 {pct:+.2f}%" if price else "待报价"
+                if self.cfg["privacy"] and self.page != "大盘" and price:
+                    value = f"今日 {pct:+.2f}%"
+                if is_pos and price:
+                    value += f"  浮盈亏 {q['pnl_pct']:+.2f}%"
+                lb.insert("end", f"  {q.get('name', '')}  {q['code']}    {value}")
+                lb.itemconfig("end", fg=RED if pct > 0 else GREEN if pct < 0 else INK)
+        if not self.display:
+            lb.insert("end", "   " + ((self.market_error if self.page == "大盘" else "") or "暂无记录"))
+        lb.yview_moveto(offset)
+
+    def select(self, e):
+        sel = self.listbox.curselection()
+        if sel and sel[0] < len(self.display):
+            self.show_detail(self.display[sel[0]], self.page)
+
+    def show_detail(self, a, page="消息", reveal=False):
+        if page == "消息" and not urgent(a):
+            a["read"] = True
+            self.changed()
+        w = self.window("detail", "小满 · 详情", 460, 430)
+        code = str(a.get("code", ""))
+        label(w, f"{a.get('name', '')}   {code}", size=14).pack(pady=10)
+        label(w, a.get("signal", page), RED, 11, wraplength=430).pack()
+        private = self.cfg["privacy"] and not reveal
+        lines = []
+        if page == "消息":
+            lines += [
+                a["date"] + "  " + a.get("time", "") + "   ·   " + category(a),
+                "来源  " + " / ".join(a.get("sources") or [category(a)]),
+            ]
+            if private and category(a) != "大盘":
+                lines.append("隐私模式已隐藏提醒正文。点击下方「本次显示金额」查看。")
+            else:
+                lines.append(a.get("detail", ""))
+        if private and page in ("我的持仓", "自选股"):
+            lines.append("隐私模式已开启。右键小满可显示金额。")
+        if page == "大盘" or not private:
+            for k, title in (
+                ("price", "报价"),
+                ("current_price", "当前价"),
+                ("buy_price", "持仓成本"),
+                ("shares", "持仓股数"),
+                ("pnl_amount", "浮盈亏金额"),
+                ("tp1", "止盈一"),
+                ("tp2", "止盈二"),
+                ("take_profit", "止盈"),
+                ("stop_loss", "止损"),
+                ("buy_low", "关注区下限"),
+                ("buy_high", "关注区上限"),
+            ):
+                if a.get(k) is not None:
+                    lines.append(f"{title}    {a[k]}")
+        for k, title in (("day_pct", "今日"), ("pct", "涨跌幅"), ("pnl_pct", "持仓浮盈亏")):
+            if a.get(k) is not None:
+                lines.append(f"{title}    {a[k]:+.2f}%")
+        if page == "消息" and code and not private:
+            pos = next((p for p in self.positions if p["code"] == code), None)
+            if pos:
+                lines.append(
+                    f"最近持仓快照    成本 {pos.get('buy_price')}    止损 {pos.get('stop_loss')}    止盈 {pos.get('tp1')} / {pos.get('tp2')}"
+                )
+        actions = bar(w)
+        actions.pack_configure(side="bottom", pady=10)
+        if private and page != "大盘":
+            button(actions, "本次显示金额", lambda: self.show_detail(a, page, True)).pack(
+                side="left", padx=3
+            )
+        if code and page != "大盘":
+            button(actions, "网页分析 / K线", lambda: self.website(code)).pack(side="left")
+
+        def ack():
+            if page == "消息":
+                a["read"] = True
+                self.changed()
+            self.close("detail")
+
+        button(actions, "已知晓" if urgent(a) and not a["read"] else "关闭", ack).pack(side="right")
+        box = bar(w)
+        box.pack_configure(expand=True, fill="both")
+        scroll = tk.Scrollbar(box)
+        scroll.pack(side="right", fill="y")
+        body = tk.Text(
+            box,
+            yscrollcommand=scroll.set,
+            bg=MILK,
+            fg=INK,
+            relief="flat",
+            font=(FONT, 11),
+            wrap="char",
+            padx=12,
+            pady=10,
+        )
+        scroll.config(command=body.yview)
+        body.pack(expand=True, fill="both")
+        body.insert("end", "\n\n".join(lines))
+        body.configure(state="disabled")
+
+
+def main():
+    mutex = ctypes.windll.kernel32.CreateMutexW
+    mutex.restype = ctypes.c_void_p
+    key = hashlib.sha256(str(HOME).lower().encode()).hexdigest()[:16]
+    handle = mutex(None, False, "Local\\Xiaoman-" + key)
+    if handle and ctypes.windll.kernel32.GetLastError() == 183:
+        return
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        store = Store()
+    except Exception:
+        messagebox.showerror(
+            "小满",
+            "无法读取或保存 Xiaoman.json。请使用可写目录及原 Windows 账户。\n若需重置，请先备份并移走原配置文件。",
+        )
+        root.destroy()
+        return
+    Client(root, store)
+    root.deiconify()
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
