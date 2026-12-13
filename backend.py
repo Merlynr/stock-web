@@ -1022,11 +1022,15 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
     pool = build_monitor_pool(force=force_pool)
     quotes = fetch_batch_quotes([p["code"] for p in pool])
     wl_map = {w["code"]: w for w in load_watchlist()}
+    enriched_positions, pos_alerts = positions_manager.evaluate_positions(quotes, _ALERT_COOLDOWN)
+    pos_map = {pos["code"]: pos for pos in enriched_positions}
+
     merged_pool = []
     new_alerts = []
     for p in pool:
         q = quotes.get(p["code"], {})
         w_item = wl_map.get(p["code"], {})
+        pos_item = pos_map.get(p["code"], {})
         item = {
             "code": p["code"],
             "name": q.get("name") or p["name"],
@@ -1040,6 +1044,10 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
         for key in ("buy_low", "buy_high", "take_profit", "stop_loss"):
             if key in w_item:
                 item[key] = w_item[key]
+        if pos_item:
+            item["pos_buy_price"] = pos_item.get("buy_price")
+            item["pos_tp1"] = pos_item.get("tp1")
+            item["pos_stop_loss"] = pos_item.get("stop_loss")
         merged_pool.append(item)
         if q:
             alerts = _detect_stock_anomaly(q, p["sources"])
@@ -1047,7 +1055,6 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
                 alerts.extend(_check_price_target_alerts(q, w_item, p["sources"]))
             new_alerts.extend(alerts)
 
-    enriched_positions, pos_alerts = positions_manager.evaluate_positions(quotes, _ALERT_COOLDOWN)
     if pos_alerts:
         new_alerts.extend(pos_alerts)
 

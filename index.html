@@ -3115,15 +3115,21 @@ var YYZ_TAG_LIST = [
                     var c = it.pct >= 0 ? '#ff5252' : '#00e676';
                     var isWl = (it.sources || []).indexOf("自选") >= 0;
                     var targetParts = [];
-                    if (it.buy_low || it.buy_high) {
-                        var bStr = (it.buy_low ? Number(it.buy_low).toFixed(2) : '-') + '~' + (it.buy_high ? Number(it.buy_high).toFixed(2) : '-');
-                        targetParts.push('<span style="color:#ffd740;">买:' + bStr + '</span>');
-                    }
-                    if (it.take_profit) {
-                        targetParts.push('<span style="color:#ff5252;">盈:' + Number(it.take_profit).toFixed(2) + '</span>');
-                    }
-                    if (it.stop_loss) {
-                        targetParts.push('<span style="color:#00e676;">损:' + Number(it.stop_loss).toFixed(2) + '</span>');
+                    if (it.pos_buy_price) {
+                        targetParts.push('<span style="color:#82b1ff;">仓本:' + Number(it.pos_buy_price).toFixed(2) + '</span>');
+                        if (it.pos_tp1) targetParts.push('<span style="color:#ff5252;">盈1:' + Number(it.pos_tp1).toFixed(2) + '</span>');
+                        if (it.pos_stop_loss) targetParts.push('<span style="color:#00e676;">损:' + Number(it.pos_stop_loss).toFixed(2) + '</span>');
+                    } else {
+                        if (it.buy_low || it.buy_high) {
+                            var bStr = (it.buy_low ? Number(it.buy_low).toFixed(2) : '-') + '~' + (it.buy_high ? Number(it.buy_high).toFixed(2) : '-');
+                            targetParts.push('<span style="color:#ffd740;">买:' + bStr + '</span>');
+                        }
+                        if (it.take_profit) {
+                            targetParts.push('<span style="color:#ff5252;">盈:' + Number(it.take_profit).toFixed(2) + '</span>');
+                        }
+                        if (it.stop_loss) {
+                            targetParts.push('<span style="color:#00e676;">损:' + Number(it.stop_loss).toFixed(2) + '</span>');
+                        }
                     }
                     var targetCell = targetParts.length ? targetParts.join(' ') : '<span style="color:#555;">-</span>';
                     h += '<tr>' +
