@@ -4261,14 +4261,28 @@ var YYZ_TAG_LIST = [
 
             var dateLabel = detailDate + ' ▾';
             var headerHtml = '<div class="lhb-detail-header">';
-            headerHtml += '<span class="title" title="点击跳转到股票列表" onclick="jumpToStockPage(\'' + code + '\')">' + (name || code) + '</span>';
+            headerHtml += '<span class="title" id="detailStockTitle" title="点击跳转到股票列表" onclick="jumpToStockPage(\'' + code + '\')">' + (name || code) + '</span>';
             headerHtml += '<button class="advice-btn" id="btnAdvice">综合操作建议</button>';
             headerHtml += '<button class="advice-btn" id="btnBacktest" style="margin-left:6px;">回测验证</button>';
+            headerHtml += '<button class="advice-btn" id="btnStockAddWl" style="margin-left:6px;border-color:#26a69a;color:#80cbc4;">+ 自选</button>';
+            headerHtml += '<button class="advice-btn" id="btnStockAddPos" style="margin-left:6px;border-color:#ffd740;color:#ffd740;">加入持仓</button>';
             headerHtml += '<span class="summary">' +
                 '<span class="lhb-date-btn" title="选择历史日期查看上榜明细" ' +
                 'onclick="openDetailDateList(this, \'' + detailDate + '\', \'' + code + '\')">' +
                 dateLabel + '</span></span>';
-            headerHtml += '</div><div id="adviceCard"></div><div id="backtestCard"></div>';
+            headerHtml += '</div>' +
+                '<div id="stockPosForm" style="display:none;background:#0d1117;border:1px solid #37474f;padding:8px 10px;margin:6px 0;font-size:12px;">' +
+                    '<div style="color:#ffd740;font-weight:bold;margin-bottom:6px;">录入我的持仓：' + escapeHtml(name || code) + ' (' + escapeHtml(code) + ')</div>' +
+                    '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+                        '<input id="spBuyPx" type="number" step="0.001" placeholder="买入价*" style="width:90px;background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="spBuyDate" placeholder="日期" value="' + new Date().toISOString().slice(0, 10) + '" style="width:100px;background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="spShares" type="number" step="100" placeholder="股数" value="100" style="width:76px;background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="spTp1" type="number" step="0.01" placeholder="止盈1(默认+6%)" style="width:108px;background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<input id="spSl" type="number" step="0.01" placeholder="止损(默认-4%)" style="width:108px;background:#151515;color:#fff;border:1px solid #333;padding:3px 6px;" />' +
+                        '<button class="advice-btn" id="btnSpSave" style="border-color:#ffd740;color:#ffd740;">确认入仓</button>' +
+                    '</div>' +
+                '</div>' +
+                '<div id="adviceCard"></div><div id="backtestCard"></div>';
 
             if (opts.fallbackFrom) {
                 headerHtml += '<div class="reason-box" style="border-left-color:#ffd740;color:#ffd740;margin-bottom:6px;">' +
@@ -4308,6 +4322,7 @@ var YYZ_TAG_LIST = [
                     };
                 }
                 initPanelHeights();
+                bindDetailQuickActions(code, name);
                 requestStockAdvice({
                     code: code,
                     name: name || code,
@@ -4397,6 +4412,7 @@ var YYZ_TAG_LIST = [
                     requestStockBacktest(code, 'ma_cross');
                 };
             }
+            bindDetailQuickActions(code, name);
             div.scrollTop = 0;
             initPanelHeights();
         }
@@ -4507,6 +4523,72 @@ var YYZ_TAG_LIST = [
             });
         }
 
+        function bindDetailQuickActions(code, name) {
+            var wlBtn = document.getElementById('btnStockAddWl');
+            if (wlBtn) {
+                wlBtn.onclick = function() {
+                    $.ajax({
+                        type: "post", url: PROXY_BASE + "/api/watchlist/add",
+                        contentType: "application/json; charset=utf-8",
+                        data: JSON.stringify({ code: code, name: name || "" }),
+                        dataType: "json",
+                        success: function() { showToast("已将 " + (name || code) + " 加入自选监控池"); },
+                        error: function() { showToast("加入自选失败"); }
+                    });
+                };
+            }
+            var posBtn = document.getElementById('btnStockAddPos');
+            if (posBtn) {
+                posBtn.onclick = function() {
+                    var f = document.getElementById('stockPosForm');
+                    if (!f) return;
+                    f.style.display = (f.style.display === 'none') ? 'block' : 'none';
+                    if (f.style.display === 'block') {
+                        var px = document.getElementById('spBuyPx');
+                        if (px) px.focus();
+                    }
+                    initPanelHeights();
+                };
+            }
+            var spSave = document.getElementById('btnSpSave');
+            if (spSave) {
+                spSave.onclick = function() {
+                    var bp = parseFloat((document.getElementById('spBuyPx') || {}).value);
+                    if (!(bp > 0)) { showToast("请输入有效的买入价"); return; }
+                    var payload = {
+                        code: code,
+                        name: name || "",
+                        buy_price: bp,
+                        buy_date: ((document.getElementById('spBuyDate') || {}).value || "").trim(),
+                        shares: parseInt((document.getElementById('spShares') || {}).value, 10) || 100
+                    };
+                    var tp1 = parseFloat((document.getElementById('spTp1') || {}).value);
+                    var sl = parseFloat((document.getElementById('spSl') || {}).value);
+                    if (tp1 > 0) payload.tp1 = tp1;
+                    if (sl > 0) payload.stop_loss = sl;
+                    spSave.disabled = true;
+                    spSave.textContent = "保存中…";
+                    $.ajax({
+                        type: "post", url: PROXY_BASE + "/api/positions/upsert",
+                        contentType: "application/json; charset=utf-8",
+                        data: JSON.stringify(payload), dataType: "json",
+                        success: function() {
+                            spSave.disabled = false;
+                            spSave.textContent = "确认入仓";
+                            var f = document.getElementById('stockPosForm');
+                            if (f) f.style.display = 'none';
+                            showToast("已将 " + (name || code) + " 加入我的持仓并开启监控");
+                        },
+                        error: function(xhr) {
+                            spSave.disabled = false;
+                            spSave.textContent = "确认入仓";
+                            showToast("加入持仓失败：" + ((xhr.responseJSON && xhr.responseJSON.error) || "参数错误"));
+                        }
+                    });
+                };
+            }
+        }
+
         function requestStockAdvice(ctx) {
             var box = document.getElementById('adviceCard');
             if (!box) return;
@@ -4522,6 +4604,10 @@ var YYZ_TAG_LIST = [
                     if (!res || res.error) {
                         box.innerHTML = '<div class="advice-box" style="border-left-color:#ff5252;">生成失败：' + escapeHtml((res && res.error) || '未知错误') + '</div>';
                         return;
+                    }
+                    var titleEl = document.getElementById('detailStockTitle');
+                    if (titleEl && res.name && res.name !== String(ctx.code) && titleEl.textContent.trim() === String(ctx.code)) {
+                        titleEl.textContent = res.name + ' (' + ctx.code + ')';
                     }
                     var scColor = res.score >= 70 ? '#ff5252' : (res.score >= 45 ? '#ffd740' : '#00e676');
                     var html = '<div class="advice-box">' +
