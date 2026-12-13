@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+
 from desktop_widget import pet_data as pd
 
 
@@ -66,6 +67,7 @@ class PetTests(unittest.TestCase):
             self.assertEqual(pd.Store(path).auth, ["", ""])
             self.assertEqual(list(Path(tmp).iterdir()), [path])
 
+
 @unittest.skipUnless(os.name == "nt", "Windows Tk menu")
 class MenuTests(unittest.TestCase):
     def test_delayed_menu_selection(self):
@@ -87,9 +89,13 @@ class MenuTests(unittest.TestCase):
                     # Windows delivers the selected command after tk_popup returns.
                     app.menu.invoke("连接设置")
                     self.assertIsNotNone(app.settings)
-                    self.assertEqual(app.menu.index("end"), 7)
+                    self.assertEqual(app.menu.index("end"), 8)
                     app.close("settings")
                 self.assertEqual(popup.call_count, 2)
+                app.menu.invoke("开启自由活动")
+                self.assertTrue(client.Store(app.store.path).cfg["roaming"])
+                app.toggle_roaming()
+                self.assertFalse(client.Store(app.store.path).cfg["roaming"])
                 self.assertEqual(app.scale.get(), 2)
                 for scale in (1, 3, 2):
                     app.size_menu.invoke(scale - 1)
@@ -100,3 +106,17 @@ class MenuTests(unittest.TestCase):
                 app.close("settings")
                 app.receive("state", {}, "需要授权，右键打开连接设置")
                 self.assertIsNone(app.settings)
+
+                app.cfg["sound"] = False
+                app.error = ""
+                app.trading = True
+                for kind, action in (("dataset_admitted", "flag"), ("pos_tp1", "coins"), ("pos_sl", "")):
+                    app.ingest([{"kind": kind, "event_ts": time.time()}])
+                    self.assertEqual(app.activity.action, action)
+                self.assertEqual(app.mode, "bell")
+                self.assertEqual(app.target["kind"], "pos_sl")
+                for scale in (1, 2, 3):
+                    app.size_menu.invoke(scale - 1)
+                    tip, badge = app.canvas.bbox("tip"), app.canvas.bbox("badge")
+                    self.assertTrue(tip[2] <= 264 and badge[2] <= 264)
+                    self.assertLessEqual(tip[3], badge[1])

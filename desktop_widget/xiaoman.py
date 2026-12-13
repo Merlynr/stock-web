@@ -17,6 +17,16 @@ MODES = {
     "bell": ("风险提醒", "持仓触及预设风险线，请查看。"),
     "nap": ("休市", "收工，打个小盹。"),
     "offline": ("连接中断", "行情断开了，等一等。"),
+    "walk": ("散步", "去任务栏走走。"),
+    "run": ("奔跑", "活动一下！"),
+    "rest": ("趴下", "歇歇脚。"),
+    "yawn": ("哈欠", "伸个懒腰。"),
+    "look": ("抬头", "你来啦。"),
+    "heart": ("摸头", "收到你的摸摸！"),
+    "lift": ("提起", "带我去哪儿？"),
+    "coins": ("撒金币", "触及止盈目标，请查看。"),
+    "flag": ("举旗", "发现新的关注标的。"),
+    "scan": ("望远镜", "正在扫描行情。"),
 }
 
 
@@ -28,15 +38,20 @@ CREAM, WHITE, TAN = "#ffe2ac", "#fff6d9", "#d99863"
 DARK, HOOF = "#382025", "#694035"
 
 
-def draw_pet(mode, t, scale=3):
+def draw_pet(mode, t, scale=3, facing_left=False):
     im = Image.new("RGBA", GRID)
     d = ImageDraw.Draw(im)
     wave = math.sin(math.pi * t)
-    nap = mode == "nap"
+    nap = mode in ("nap", "rest")
     graze = mode in ("eat", "market", "watch")
-    jump = mode == "jump"
+    jump = mode in ("jump", "coins")
     lift = round(8 * max(0, math.sin(2 * math.pi * t)) ** 0.8) if jump else 0
     breath = round(wave)
+    stride = math.pi * t * (6 if mode == "run" else 3)
+    if mode in ("run", "walk"):
+        lift = round(abs(math.sin(stride)) * (3 if mode == "run" else 1))
+    if mode == "lift":
+        lift = 5 + breath
     ox = oy = 0
 
     def poly(color, *coords, edge=None):
@@ -54,7 +69,8 @@ def draw_pet(mode, t, scale=3):
                 if ch != ".":
                     box(color, x + i, y + j, 1, 1)
 
-    d.ellipse((8 + lift, 58, 68 - lift, 61), "#B78359")
+    if mode != "lift":
+        d.ellipse((8 + lift, 58, 68 - lift, 61), "#B78359")
     if graze:
         for x in (45, 51, 58, 66, 72):
             poly(
@@ -89,6 +105,14 @@ def draw_pet(mode, t, scale=3):
 
     def leg(x, foot, far=False):
         y = 59 - lift
+        if mode in ("walk", "run", "lift"):
+            phase = stride + (math.pi if far else 0) + (2.4 if x > 30 else 0)
+            foot += round((6 if mode == "run" else 4) * math.cos(phase))
+            y -= round(4 * max(0, math.sin(phase)))
+            foot = max(3, foot)
+            if mode == "lift":
+                foot = x + round(5 * math.sin(phase))
+                y += 3
         pts = (x, 40 - lift, x + 9, 40 - lift, foot + 8, y - 3, foot, y - 3)
         poly(SHADE if far else FUR, *pts, edge=EDGE)
         if not far:
@@ -176,6 +200,8 @@ def draw_pet(mode, t, scale=3):
         box(WHITE, -2, 48, 2, 1)
     ox = 51 if not nap else 49
     oy = 45 if nap else 44 + round(math.sin(3 * math.pi * t)) if graze else 31 + breath - lift
+    if mode in ("look", "yawn", "heart"):
+        oy -= 3 + round(2 * abs(wave))
     # Ears and ivory horns
     for k in (-1, 1):
         poly(RUST, 12 * k, -8, 19 * k, -11, 24 * k, -10, 27 * k, -7, 22 * k, -2, 15 * k, -1, edge=EDGE)
@@ -222,11 +248,11 @@ def draw_pet(mode, t, scale=3):
     stamp(-2, -10, (".##.##.", "#######", "#######", ".#####.", "..###..", "...#..."), WHITE)
     for k in (-1, 1):
         x = 1 + k * 9
-        if nap or graze or jump or t % 2 >= 1.875:
-            line(DARK, x - 2, 1, x, (-1 if jump else 2), x + 2, 1, width=2)
+        if mode == "nap" or graze or jump or mode in ("yawn", "heart") or t % 2 >= 1.875:
+            line(DARK, x - 2, 1, x, (-1 if jump or mode == "heart" else 2), x + 2, 1, width=2)
         else:
             box(DARK, x - 2, -2, 5, 6)
-            box(WHITE, x - 1, -1, 2, 2)
+            box(WHITE, x - 1, -2 if mode == "look" else -1, 2, 2)
             box("#975132", x, 2, 2, 1)
             if mode != "offline":
                 line(EDGE, x + 3 * k, -6, x - 3 * k, -4, width=2)
@@ -237,6 +263,19 @@ def draw_pet(mode, t, scale=3):
     for x in (-4, 6):
         box(SHADE, x, 7, 2, 2)
     line(SHADE, -1, 11, 1, 12, 3, 12, 5, 10)
+    if mode == "yawn":
+        gap = round(4 * math.sin(math.pi * t / 2))
+        d.ellipse((ox - 2, oy + 10 - gap, ox + 5, oy + 12 + gap), DARK)
+        box("#f59071", 0, 10 + gap, 4, 2)
+    if mode == "scan":
+        oy += breath
+        box(DARK, -11, -3, 24, 6)
+        for x in (-8, 10):
+            d.ellipse((ox + x - 8, oy - 8, ox + x + 8, oy + 8), "#344156", DARK, 2)
+            d.ellipse((ox + x - 5, oy - 5, ox + x + 5, oy + 5), "#57beda", "#adf1ff")
+            box(WHITE, x - 3 + breath, -3, 3, 2)
+            line("#1474a3", x, 4, x + 3, 2, x + 4, 0)
+        oy -= breath
     if graze:
         line("#537321", 4, 11, 9, 14, 15, 11 + breath, width=2)
     # Badge uses a hand-pixelled font at native resolution.
@@ -244,7 +283,8 @@ def draw_pet(mode, t, scale=3):
     box(EDGE, 14, -4, 13, 10)
     box("#ffcc42", 15, -3, 11, 8)
     box(EDGE, 19, -5, 3, 2)
-    stamp(15, -1, ("###.###.###", "#.....#.#.#", "###.###.#.#", "..#.#...#.#", "###.###.###"), EDGE)
+    digits = ("###.###.###", "#.....#.#.#", "###.###.#.#", "..#.#...#.#", "###.###.###")
+    stamp(15, -1, [row[::-1] for row in digits] if facing_left else digits, EDGE)
     ox = oy = 0
     if jump:
         for x, y in ((8, 35), (32, 14), (73, 16)):
@@ -252,7 +292,7 @@ def draw_pet(mode, t, scale=3):
             line("#e88a16", x - r, y, x + r, y, width=2)
             line("#e88a16", x, y - r, x, y + r, width=2)
             box("#ffe858", x - 1, y - 1, 3, 3)
-    if nap:
+    if mode == "nap":
         for x, y in ((53, 18), (60, 12), (67, 6)):
             stamp(x, y + breath, ("#####", "...#.", "..#..", ".#...", "#####"), EDGE)
     if mode in ("bell", "offline"):
@@ -266,6 +306,27 @@ def draw_pet(mode, t, scale=3):
             else (".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#.."),
             EDGE,
         )
+    if mode == "heart":
+        for x, y in ((21, 15), (31, 8), (66, 4)):
+            stamp(
+                x, y + breath, (".##.##.", "#######", "#######", ".#####.", "..###..", "...#..."), "#ed334b"
+            )
+            box("#ffc1b2", x + 1, y + breath + 1, 2, 1)
+    if mode == "flag":
+        line(DARK, 28, 39, 28, 5, width=2)
+        box("#ffcf44", 27, 3, 3, 3)
+        poly("#ec4230", 27, 6, 17, 5 + breath, 6, 7, 10, 13, 6, 19, 17, 17 + breath, 27, 18, edge=EDGE)
+        stamp(14, 8 + breath, ("...#...", "..###..", ".#####.", "...#...", "...#...", "...#..."), WHITE)
+        box(HOOF, 25, 34, 7, 5)
+    if mode == "coins":
+        for i, x in enumerate((7, 19, 29, 68, 74)):
+            p = (t + i * 0.37) % 1
+            y = 6 + round(49 * p * p)
+            w = 1 + round(2 * abs(math.cos(2 * math.pi * p)))
+            d.ellipse((x - w, y - 4, x + w, y + 4), "#ffd737", "#a55114")
+            box(WHITE, x, y - 2, 1, 4)
+    if facing_left:
+        im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
     return im.resize((im.width * scale, im.height * scale), Image.Resampling.NEAREST)
 
 

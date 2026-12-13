@@ -1,0 +1,75 @@
+"""V1.2 behavior, display boundaries, and pixel animation checks."""
+
+import importlib.util
+import unittest
+
+from desktop_widget.activity import Activity, fit
+
+
+class ActivityTests(unittest.TestCase):
+    def setUp(self):
+        self.a = Activity(0)
+
+    def pose(self, now, mode="idle", **opts):
+        flags = dict(roaming=False, snooze=False, busy=False, held=False, paused=False)
+        flags.update(opts)
+        return self.a.choose(now, mode, **flags)
+
+    def test_fixed_position_and_walking_cycle(self):
+        self.assertEqual(self.pose(9), "yawn")
+        self.assertEqual(self.pose(12), "idle")
+        self.assertEqual(self.pose(40, roaming=True, paused=True), "idle")
+        self.assertIn(self.pose(41, roaming=True), ("walk", "run"))
+        self.assertEqual(self.pose(48, "nap", roaming=True), "rest")
+        self.assertEqual(self.pose(54, "nap", roaming=True), "yawn")
+        self.assertEqual(self.pose(57, "nap", roaming=True), "nap")
+
+    def test_important_messages_preempt_actions(self):
+        for name in ("look", "heart", "flag", "walk", "run", "rest", "yawn"):
+            self.a.play(name, 1, 3)
+            self.assertEqual(self.pose(2, "bell", busy=True, held=True, snooze=True), "bell")
+            self.assertEqual(self.pose(3), "idle")
+        self.a.play("coins", 5, 2)
+        self.assertEqual(self.pose(6, "bell"), "coins")
+        self.assertEqual(self.pose(7, "bell"), "bell")
+
+    def test_gesture_scan_and_sleep(self):
+        self.assertEqual(self.pose(1, held=True), "lift")
+        self.assertEqual(self.pose(1, busy=True), "scan")
+        self.assertEqual(self.pose(1, snooze=True, busy=True), "nap")
+        self.a.play("heart", 1, 2)
+        self.assertEqual(self.pose(2, "nap", paused=True), "heart")
+        self.assertEqual(self.pose(4, "nap"), "nap")
+        self.assertEqual(self.pose(40, "eat", roaming=True), "eat")
+
+    def test_left_display_taskbar_and_unplug(self):
+        area = (-1600, -100, 0, 760)
+        x, y = self.a.step(0.1, area, -1600, 550, 192, "run")
+        self.assertEqual(x, -1600)
+        self.assertEqual(self.a.direction, 1)
+        for n in range(2, 30):
+            x, y = self.a.step(n * 0.1, area, x, y, 192, "walk")
+        self.assertGreater(x, -1600)
+        self.assertEqual(y, 568)
+        self.assertEqual(fit((0, 0, 1280, 720), x, y, 264, 192), (0, 528))
+        self.assertEqual(fit(area, 1000, 1000, 264, 258), (-264, 502))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("PIL") and importlib.util.find_spec("tkinter"), "desktop build"
+    )
+    def test_all_frames_fit_at_every_scale(self):
+        from desktop_widget.xiaoman import MODES, draw_pet
+
+        for scale in (1, 2, 3):
+            for mode in MODES:
+                frames = set()
+                for i in range(32):
+                    im = draw_pet(mode, i / 16, scale)
+                    self.assertEqual(im.size, (80 * scale, 66 * scale))
+                    l, t, r, b = im.getbbox()
+                    self.assertTrue(l > 0 and t > 0 and r < im.width and b < im.height, (mode, i, scale))
+                    frames.add(hash(im.tobytes()))
+                    if mode in ("walk", "run"):
+                        mirror = draw_pet(mode, i / 16, scale, True)
+                        self.assertEqual(mirror.getbbox(), (im.width - r, t, im.width - l, b))
+                self.assertGreater(len(frames), 1, mode)

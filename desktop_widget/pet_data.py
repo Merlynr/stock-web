@@ -19,6 +19,7 @@ DEFAULT = dict(
     privacy=True,
     sound=True,
     pet_scale=2,
+    roaming=False,
     x=None,
     y=None,
     poll_seconds=30,
@@ -93,6 +94,7 @@ class Store:
         if self.path.exists():
             obj = json.loads(self.path.read_text("utf-8-sig"))
             self.cfg.update({k: obj[k] for k in DEFAULT if k in obj})
+            self.cfg["roaming"] = self.cfg["roaming"] is True
             if type(self.cfg["pet_scale"]) is not int or self.cfg["pet_scale"] not in (1, 2, 3):
                 self.cfg["pet_scale"] = DEFAULT["pet_scale"]
             if "pet_scale" not in obj and isinstance(self.cfg["y"], int):

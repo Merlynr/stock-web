@@ -8,9 +8,11 @@ import time
 import tkinter as tk
 import webbrowser
 import winsound
+from collections import OrderedDict
 from datetime import datetime
 from tkinter import messagebox
 
+from activity import Activity, fit, work_area
 from pet_data import (
     CST,
     HOME,
@@ -73,7 +75,13 @@ class Client(Pet):
         self.mode = "bell" if self.store.pending() else "idle"
         self.risk_until = 0
         self.frame = 0
-        self.cache = {}
+        self.cache = OrderedDict()
+        self.activity = Activity(time.monotonic())
+        self.hover = self.pressed = self.stroked = self.moved = False
+        self.hold_timer = None
+        self.last_pose = None
+        self.jump_until = 0
+        self.bounds_check = 0
         self.snooze = False
         self.click = self.hide = None
         self.target = None
@@ -89,12 +97,14 @@ class Client(Pet):
         root.attributes("-topmost", True, "-transparentcolor", key)
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         x, y = self.cfg["x"], self.cfg["y"]
-        if not isinstance(x, int) or not 0 <= x <= sw - 240:
+        if not isinstance(x, int):
             x = max(0, sw - 300)
         self.scale = tk.IntVar(root, self.cfg["pet_scale"])
         height = 60 + GRID[1] * self.scale.get()
-        if not isinstance(y, int) or not 0 <= y <= sh - height:
+        if not isinstance(y, int):
             y = max(0, sh - height - 77)
+        self.area = work_area(x + 132, y + height // 2)
+        x, y = fit(self.area, x, y, 264, height)
         root.geometry(f"264x{height}+{x}+{y}")
         c = self.canvas = tk.Canvas(root, width=264, height=height, bg=key, highlightthickness=0)
         c.pack()
@@ -110,7 +120,9 @@ class Client(Pet):
         for n, name in enumerate(("迷你", "适中", "原版"), 1):
             self.size_menu.add_radiobutton(
                 label=f"{name}   {GRID[0] * n} × {GRID[1] * n}",
-                variable=self.scale, value=n, command=self.resize_pet,
+                variable=self.scale,
+                value=n,
+                command=self.resize_pet,
             )
         self.place_badge()
         c.bind("<Button-3>", self.popup)
@@ -118,7 +130,8 @@ class Client(Pet):
         c.bind("<B1-Motion>", self.drag)
         c.bind("<ButtonRelease-1>", self.release)
         c.bind("<Double-Button-1>", self.double)
-        c.bind("<Enter>", lambda e: self.summary() if not self.target and not self.snooze else None)
+        c.bind("<Enter>", self.approach)
+        c.bind("<Leave>", lambda e: setattr(self, "hover", False))
         root.protocol("WM_DELETE_WINDOW", self.exit)
         self.badge()
         self.summary()
@@ -135,15 +148,53 @@ class Client(Pet):
         self.save()
         self.root.destroy()
 
+    def approach(self, e):
+        self.hover = True
+        if not self.target and not self.snooze and not self.pressed:
+            self.activity.play("look", time.monotonic(), 1.25)
+            self.summary()
+
+    def stroke(self):
+        self.hold_timer = None
+        if self.pressed and not self.moved:
+            self.stroked = True
+            self.activity.play("heart", time.monotonic(), 1.8)
+
     def press(self, e):
         self.skip = False
+        self.pressed = True
+        self.stroked = False
         super().press(e)
+        if self.sprite in self.canvas.find_withtag("current"):
+            self.hold_timer = self.root.after(500, self.stroke)
+
+    def drag(self, e):
+        if not self.pressed:
+            return
+        super().drag(e)
+        if self.moved:
+            self.activity.cancel(time.monotonic())
+
+    def constrain(self):
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        height = 60 + GRID[1] * self.scale.get()
+        self.area = work_area(x + 132, y + height // 2)
+        nx, ny = fit(self.area, x, y, 264, height)
+        if (nx, ny) != (x, y):
+            self.root.geometry(f"+{nx}+{ny}")
+        return nx, ny
 
     def release(self, e):
-        if self.skip:
+        self.pressed = False
+        if self.hold_timer:
+            self.root.after_cancel(self.hold_timer)
+            self.hold_timer = None
+        if self.skip or (self.stroked and not self.moved):
             return
         if self.moved:
-            self.cfg.update(x=self.root.winfo_x(), y=self.root.winfo_y())
+            self.root.update_idletasks()
+            x, y = self.constrain()
+            self.cfg.update(x=x, y=y)
             self.save()
         elif e.y < 60 and self.canvas.itemcget("tip", "state") != "hidden":
             if self.target:
@@ -155,9 +206,12 @@ class Client(Pet):
         elif "badge" in self.canvas.gettags("current"):
             self.open_center()
         else:
-            self.click = self.root.after(260, self.summary)
+            self.click = self.root.after(ctypes.windll.user32.GetDoubleClickTime(), self.summary)
 
     def double(self, e):
+        if self.sprite not in self.canvas.find_withtag("current"):
+            self.press(e)
+            return
         super().press(e)
         self.skip = True
         if self.click:
@@ -183,7 +237,21 @@ class Client(Pet):
         ]:
             menu.add_command(label=title, command=cmd)
         menu.insert_cascade(2, label="桌宠大小", menu=self.size_menu)
+        menu.insert_command(
+            3,
+            label="切换到固定位置" if self.cfg["roaming"] else "开启自由活动",
+            command=self.toggle_roaming,
+        )
+        self.activity.cancel(time.monotonic())
         menu.tk_popup(e.x_root, e.y_root)
+
+    def toggle_roaming(self):
+        self.cfg["roaming"] = not self.cfg["roaming"]
+        x, y = self.constrain()
+        self.cfg.update(x=x, y=y)
+        self.activity.cancel(time.monotonic())
+        self.activity.next_idle = time.monotonic() + 1
+        self.save()
 
     def place_badge(self):
         x = min(240, 150 + 36 * self.scale.get())
@@ -199,7 +267,7 @@ class Client(Pet):
         height = 60 + GRID[1] * scale
         x = self.root.winfo_x()
         y = self.root.winfo_y() + 61 * (old - scale)
-        y = max(0, min(y, self.root.winfo_screenheight() - height))
+        x, y = fit(self.area, x, y, 264, height)
         self.cfg.update(pet_scale=scale, x=x, y=y)
         self.root.geometry(f"264x{height}+{x}+{y}")
         self.canvas.configure(height=height)
@@ -226,19 +294,50 @@ class Client(Pet):
         if self.risk_until and time.monotonic() >= self.risk_until:
             self.risk_until = 0
             self.update_mood()
-        mode = "nap" if self.snooze and self.mode != "bell" else self.mode
-        # Celebration lasts two jumps. Keep the portfolio summary available.
-        if mode == "jump" and self.frame >= 32:
-            mode = "idle"
-        key = mode, self.frame % 32
+        now = time.monotonic()
+        if not self.pressed and now >= self.bounds_check and self.root.winfo_ismapped():
+            self.constrain()
+            self.bounds_check = now + 2
+        base = "idle" if self.mode == "jump" and now >= self.jump_until else self.mode
+        mode = self.activity.choose(
+            now,
+            base,
+            roaming=self.cfg["roaming"],
+            snooze=self.snooze,
+            busy="scan" in self.busy,
+            held=self.pressed and self.moved,
+            paused=bool(
+                self.hover or self.pressed or self.center or self.settings or self.detail or self.target
+            ),
+        )
+        walking = mode in ("walk", "run")
+        if walking:
+            x, y = self.activity.step(
+                now, self.area, self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_height(), mode
+            )
+            # Finish descending to the work-area edge before lying down.
+            if y + self.root.winfo_height() < self.area[3]:
+                self.activity.until = max(self.activity.until, now + 1)
+                self.activity.next_idle = self.activity.until
+            self.root.geometry(f"+{x}+{y}")
+        if mode != self.last_pose:
+            self.frame = 0
+            self.last_pose = mode
+        key = mode, self.frame % 32, walking and self.activity.direction < 0
         if key not in self.cache:
             from PIL import ImageTk
             from xiaoman import draw_pet
 
-            self.cache[key] = ImageTk.PhotoImage(draw_pet(mode, key[1] / 16, self.scale.get()), master=self.root)
+            self.cache[key] = ImageTk.PhotoImage(
+                draw_pet(mode, key[1] / 16, self.scale.get(), key[2]), master=self.root
+            )
+            if len(self.cache) > 96:
+                self.cache.popitem(last=False)
+        self.cache.move_to_end(key)
         self.canvas.itemconfigure(self.sprite, image=self.cache[key])
-        self.frame += 1
-        self.root.after(63, self.tick)
+        step = 4 if mode == "nap" else 1
+        self.frame += step
+        self.root.after(63 * step, self.tick)
 
     def badge(self):
         count = sum(not a["read"] for a in self.store.rows)
@@ -301,6 +400,8 @@ class Client(Pet):
         if kind in self.busy:
             return
         self.busy.add(kind)
+        if kind == "scan":
+            self.activity.scan_until = time.monotonic() + 1.5
         gen = self.generation
         base, auth = self.cfg["server"], list(self.store.auth)
 
@@ -412,8 +513,17 @@ class Client(Pet):
     def ingest(self, alerts, reconnected=False):
         before = len(self.store.rows)
         new = self.store.merge(alerts)
-        if any(a["kind"] in RISK and not urgent(a) and time.time() - a["received"] < 180 for a in new):
-            self.risk_until = time.monotonic() + 6.5
+        recent = {a["kind"] for a in new if time.time() - a["received"] < 180}
+        now = time.monotonic()
+        if recent & RISK or any(a["kind"] in RISK for a in self.store.pending()):
+            self.activity.cancel(now)
+            if any(a["kind"] in RISK and not urgent(a) and time.time() - a["received"] < 180 for a in new):
+                self.risk_until = now + 6.5
+        elif not self.snooze and not self.risk_until:
+            if recent & {"pos_tp1", "pos_tp2", "price_tp"}:
+                self.activity.play("coins", now, 2)
+            elif "dataset_admitted" in recent and not self.store.pending():
+                self.activity.play("flag", now, 3)
         if new or before != len(self.store.rows):
             self.save()
         self.badge()
@@ -446,6 +556,8 @@ class Client(Pet):
         else:
             mode = self.mood.update(self.sample, self.positions, self.watch, self.indices)
         if mode != self.mode:
+            if mode == "jump":
+                self.jump_until = time.monotonic() + 2
             self.frame = 0
             if mode in ("jump", "eat", "market", "watch") and not self.snooze and not self.target:
                 self.bubble(MODES[mode][0], MODES[mode][1])
@@ -465,11 +577,12 @@ class Client(Pet):
         w.attributes("-topmost", True)
         w.protocol("WM_DELETE_WINDOW", lambda: self.close(which))
         w.bind("<Escape>", lambda e: self.close(which))
-        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+        left, top, right, bottom = self.area
         x, y = self.root.winfo_x(), self.root.winfo_y()
-        x = x - width - 10 if x > width + 10 else min(x + 260, sw - width - 20)
-        y = min(y + self.root.winfo_height() - 43 - height, sh - height - 80)
-        w.geometry(f"{width}x{height}+{max(0, x)}+{max(32, y)}")
+        x = x - width - 10 if x - left > width + 10 else x + 260
+        y += self.root.winfo_height() - 43 - height
+        x, y = fit((left + 6, top + 32, right - 6, bottom - 8), x, y, width, height)
+        w.geometry(f"{width}x{height}+{x}+{y}")
         w.focus_force()
         return w
 
