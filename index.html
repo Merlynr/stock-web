@@ -3008,7 +3008,9 @@ var YYZ_TAG_LIST = [
                         '<input id="cfgTgToken" type="password" placeholder="TG Bot Token" style="background:#151515;color:#fff;border:1px solid #333;padding:4px 6px;" />' +
                         '<input id="cfgTgChat" placeholder="TG Chat ID" style="background:#151515;color:#fff;border:1px solid #333;padding:4px 6px;" />' +
                     '</div>' +
-                    '<div style="display:flex;gap:8px;align-items:center;">' +
+                    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
+                        '<label style="font-size:11px;color:#b0bec5;display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="cfgTgInsecureSsl" />跳过 Telegram SSL 证书校验</label>' +
+                        '<button class="sec-btn" id="btnDiscoverTgChat">自动获取 Chat ID</button>' +
                         '<button class="sec-btn active" id="btnSaveNotify">保存配置</button>' +
                         '<button class="sec-btn" id="btnTestNotify">发送测试通知</button>' +
                         '<span id="notifyCfgMsg" style="color:#82b1ff;"></span>' +
@@ -3274,6 +3276,7 @@ var YYZ_TAG_LIST = [
                 document.getElementById("cfgEmailTo").value = n.email_to || "";
                 document.getElementById("cfgTgToken").value = n.tg_bot_token || "";
                 document.getElementById("cfgTgChat").value = n.tg_chat_id || "";
+                document.getElementById("cfgTgInsecureSsl").checked = !!n.tg_insecure_ssl;
             }
 
             function fetchState() {
@@ -3454,7 +3457,8 @@ var YYZ_TAG_LIST = [
                     smtp_pass: document.getElementById("cfgSmtpPass").value,
                     email_to: document.getElementById("cfgEmailTo").value,
                     tg_bot_token: document.getElementById("cfgTgToken").value,
-                    tg_chat_id: document.getElementById("cfgTgChat").value
+                    tg_chat_id: document.getElementById("cfgTgChat").value,
+                    tg_insecure_ssl: !!document.getElementById("cfgTgInsecureSsl").checked
                 };
                 $.ajax({
                     type: "post", url: PROXY_BASE + "/api/notify/config",
@@ -3462,6 +3466,25 @@ var YYZ_TAG_LIST = [
                     success: function(res) {
                         fillNotifyForm(res);
                         document.getElementById("notifyCfgMsg").textContent = "已保存（邮件:" + (res.email_ready ? "就绪" : "未配") + " / TG:" + (res.tg_ready ? "就绪" : "未配") + "）";
+                    }
+                });
+            };
+            document.getElementById("btnDiscoverTgChat").onclick = function() {
+                document.getElementById("notifyCfgMsg").textContent = "正在获取 Chat ID…";
+                $.ajax({
+                    type: "post", url: PROXY_BASE + "/api/notify/tg-discover",
+                    contentType: "application/json; charset=utf-8",
+                    data: JSON.stringify({
+                        tg_bot_token: document.getElementById("cfgTgToken").value,
+                        tg_insecure_ssl: !!document.getElementById("cfgTgInsecureSsl").checked
+                    }),
+                    dataType: "json",
+                    success: function(res) {
+                        fillNotifyForm(res);
+                        document.getElementById("notifyCfgMsg").textContent = "已自动填入 Chat ID: " + (res.tg_chat_id || "-");
+                    },
+                    error: function(xhr) {
+                        document.getElementById("notifyCfgMsg").textContent = "获取失败：" + ((xhr.responseJSON && xhr.responseJSON.error) || "请先给机器人发 /start");
                     }
                 });
             };

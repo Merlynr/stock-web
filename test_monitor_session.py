@@ -96,6 +96,29 @@ class TestMonitorSession(unittest.TestCase):
                 self.assertEqual([a["code"] for a in sent3], ["600126"])
                 self.assertEqual(mock_dispatch.call_count, 2)
 
+    def test_tg_insecure_ssl_and_discover_chat_id(self):
+        self.assertIsNone(backend._tg_ssl_context({"tg_insecure_ssl": False}))
+        self.assertIsNotNone(backend._tg_ssl_context({"tg_insecure_ssl": True}))
+
+        class _FakeResp:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def read(self):
+                return self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        fake_body = b'{"ok": true, "result": [{"message": {"chat": {"id": 987654321}}}]}'
+        with patch("urllib.request.urlopen", return_value=_FakeResp(fake_body)):
+            cid, err = backend.discover_tg_chat_id({"tg_bot_token": "dummy", "tg_insecure_ssl": True})
+            self.assertEqual(cid, "987654321")
+            self.assertIsNone(err)
+
 
 if __name__ == "__main__":
     unittest.main()

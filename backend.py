@@ -18,6 +18,7 @@ import math
 import os
 import re
 import smtplib
+import ssl
 import sys
 import threading
 import time
@@ -639,6 +640,7 @@ def load_notify_config() -> dict[str, Any]:
         "email_to": os.environ.get("NOTIFY_EMAIL_TO", ""),
         "tg_bot_token": os.environ.get("TG_BOT_TOKEN", ""),
         "tg_chat_id": os.environ.get("TG_CHAT_ID", ""),
+        "tg_insecure_ssl": os.environ.get("TG_INSECURE_SSL", "").lower() in ("1", "true", "yes"),
     }
     if os.path.isfile(NOTIFY_FILE):
         try:
@@ -663,6 +665,8 @@ def save_notify_config(data: dict[str, Any]) -> None:
                 cur[k] = val
             elif val == "":
                 cur[k] = ""
+    if "tg_insecure_ssl" in data:
+        cur["tg_insecure_ssl"] = bool(data["tg_insecure_ssl"])
     if "smtp_port" in data:
         try:
             cur["smtp_port"] = int(data["smtp_port"] or 465)
@@ -682,6 +686,7 @@ def masked_notify_config() -> dict[str, Any]:
         "email_to": cfg.get("email_to", ""),
         "tg_bot_token": "******" if cfg.get("tg_bot_token") else "",
         "tg_chat_id": cfg.get("tg_chat_id", ""),
+        "tg_insecure_ssl": bool(cfg.get("tg_insecure_ssl", False)),
         "email_ready": bool(cfg.get("smtp_host") and cfg.get("smtp_user") and cfg.get("smtp_pass") and cfg.get("email_to")),
         "tg_ready": bool(cfg.get("tg_bot_token") and cfg.get("tg_chat_id")),
     }
@@ -710,6 +715,34 @@ def _send_email_sync(cfg: dict[str, Any], subject: str, body: str) -> str | None
         return str(e)
 
 
+def _tg_ssl_context(cfg: dict[str, Any]) -> ssl.SSLContext | None:
+    if cfg.get("tg_insecure_ssl"):
+        return ssl._create_unverified_context()
+    return None
+
+
+def discover_tg_chat_id(cfg: dict[str, Any]) -> tuple[str | None, str | None]:
+    """从 Telegram Bot getUpdates 自动提取最新对话的 chat_id。"""
+    token = cfg.get("tg_bot_token", "")
+    if not token:
+        return None, "请先填写 Telegram Bot Token"
+    url = f"https://api.telegram.org/bot{token}/getUpdates"
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=12, context=_tg_ssl_context(cfg)) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        if not res.get("ok"):
+            return None, str(res)
+        for upd in reversed(res.get("result") or []):
+            msg = upd.get("message") or upd.get("channel_post") or upd.get("my_chat_member") or {}
+            chat = msg.get("chat") or {}
+            if chat.get("id") is not None:
+                return str(chat["id"]), None
+        return None, "未找到聊天记录，请先在 Telegram 给机器人发送一条 /start"
+    except Exception as e:
+        return None, str(e)
+
+
 def _send_tg_sync(cfg: dict[str, Any], text: str) -> str | None:
     token = cfg.get("tg_bot_token", "")
     chat_id = cfg.get("tg_chat_id", "")
@@ -723,7 +756,7 @@ def _send_tg_sync(cfg: dict[str, Any], text: str) -> str | None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=10, context=_tg_ssl_context(cfg)) as resp:
             res = json.loads(resp.read().decode("utf-8"))
         return None if res.get("ok") else str(res)
     except Exception as e:
@@ -1700,6 +1733,24 @@ class AppHandler(SimpleHTTPRequestHandler):
             self._send_json(masked_notify_config())
             return
 
+        if parsed.path == "/api/notify/tg-discover":
+            cfg = load_notify_config()
+            if payload.get("tg_bot_token") and set(str(payload["tg_bot_token"])) != {"*"}:
+                cfg["tg_bot_token"] = str(payload["tg_bot_token"]).strip()
+            if "tg_insecure_ssl" in payload:
+                cfg["tg_insecure_ssl"] = bool(payload["tg_insecure_ssl"])
+            chat_id, err = discover_tg_chat_id(cfg)
+            if chat_id:
+                save_notify_config({
+                    "tg_bot_token": cfg.get("tg_bot_token", ""),
+                    "tg_chat_id": chat_id,
+                    "tg_insecure_ssl": bool(cfg.get("tg_insecure_ssl", False)),
+                })
+                self._send_json({"ok": True, "tg_chat_id": chat_id, **masked_notify_config()})
+            else:
+                self._send_json({"ok": False, "error": err or "获取失败"}, 400)
+            return
+
         if parsed.path == "/api/monitor/test-notify":
             cfg = load_notify_config()
             channel = str(payload.get("channel") or "all")
@@ -1707,6 +1758,11 @@ class AppHandler(SimpleHTTPRequestHandler):
             if channel in ("all", "email"):
                 results["email"] = _send_email_sync(cfg, "[游资动向] 邮件告警测试", "这是一条来自大A游资动向监控系统的测试邮件。") or "ok"
             if channel in ("all", "tg"):
+                if cfg.get("tg_bot_token") and not cfg.get("tg_chat_id"):
+                    chat_id, _ = discover_tg_chat_id(cfg)
+                    if chat_id:
+                        save_notify_config({"tg_chat_id": chat_id})
+                        cfg["tg_chat_id"] = chat_id
                 results["tg"] = _send_tg_sync(cfg, "[游资动向] Telegram 告警测试：通道连通正常。") or "ok"
             self._send_json(results)
             return
