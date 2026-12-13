@@ -150,7 +150,7 @@ class Buddy:
                 and self.app.mode in ("idle", "nap")
                 and not self.app.risk_until
             ):
-                self.app.bubble("小满读报 · " + new["source"], new["title"], {"news_id": new["id"]})
+                self.app.notify_news(new)
                 self.app.activity.play("paper", now, 6)
 
     def invalidate(self):

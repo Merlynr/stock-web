@@ -140,8 +140,8 @@ class CompanionWindowTests(unittest.TestCase):
             b.switch()
             b.poll(now + 10)
             self.assertEqual(sample.call_count, 2)
-            self.assertNotIn("private-example", path.read_text())
-            self.assertNotIn("local-example", path.read_text())
+            self.assertNotIn("private-example", path.read_text(encoding="utf8"))
+            self.assertNotIn("local-example", path.read_text(encoding="utf8"))
             self.assertEqual(client.Store(path).cfg["rules"], {"private-example": "forum"})
             with patch.object(buddy.messagebox, "askyesno", return_value=True):
                 b.clear_stats()

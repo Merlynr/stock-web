@@ -46,7 +46,7 @@ CREAM, WHITE, TAN = "#ffe2ac", "#fff6d9", "#d99863"
 DARK, HOOF = "#382025", "#694035"
 
 
-def draw_pet(mode, t, scale=3, facing_left=False):
+def draw_pet(mode, t, scale=3, facing_left=False, outfit="原装"):
     im = Image.new("RGBA", GRID)
     d = ImageDraw.Draw(im)
     wave = math.sin(math.pi * t)
@@ -265,6 +265,25 @@ def draw_pet(mode, t, scale=3, facing_left=False):
             if mode != "offline":
                 line(EDGE, x + 3 * k, -6, x - 3 * k, -4, width=2)
         box("#f39165", x - 2, 5, 4, 1)
+    if outfit == "程序员眼镜" and mode != "scan":
+        for x in (-8, 10):
+            d.rounded_rectangle((ox + x - 6, oy - 4, ox + x + 6, oy + 4), 2, outline="#202c46", width=2)
+            line("#83d1eb", x - 4, -2, x - 2, -2)
+        line("#202c46", -2, -1, 4, -1, width=2)
+    if outfit in ("生日帽", "冬日帽", "财神帽"):
+        color = {"生日帽": "#ec657d", "冬日帽": "#268f96", "财神帽": "#c92320"}[outfit]
+        if outfit == "财神帽":
+            for side in (-1, 1):
+                box(EDGE, side * 12 - 4, -17, 9, 4)
+                box("#ffca4b", side * 12 - 3, -16, 7, 2)
+            poly(color, -10, -12, -8, -22, 8, -22, 10, -12, edge=EDGE)
+            box("#ffce54", -2, -20, 5, 5)
+        else:
+            poly(color, -9, -13, -2, -23, 2, -23, 9, -13, edge=EDGE)
+            box(WHITE, -2, -23, 4, 3)
+            line("#ffd869", -5, -17, 4, -17, width=2)
+        box(EDGE, -10, -14, 21, 4)
+        box(WHITE if outfit == "冬日帽" else "#ffd658", -9, -13, 19, 2)
     ox += round(math.sin(5 * math.pi * t)) if graze else 0
     d.rounded_rectangle((ox - 8, oy + 4, ox + 11, oy + 14), 5, CREAM, EDGE)
     box(WHITE, -4, 5, 12, 2)
@@ -335,6 +354,15 @@ def draw_pet(mode, t, scale=3, facing_left=False):
             box(WHITE, x, y - 2, 1, 4)
     if mode in LABELS:
         draw_props(im, mode, t)
+    if outfit == "机械键盘" and mode not in LABELS:
+        d.rounded_rectangle((16, 48, 49, 59), 2, "#283446", EDGE)
+        for i in range(10):
+            for j in range(3):
+                x, y = 18 + 3 * i, 49 + j * 3
+                d.rectangle(
+                    (x, y, x + 1, y + 1), ("#ffa469", "#7ce8cc", "#bbafff")[(i + j + int(t * 5)) % 3]
+                )
+        d.rectangle((26, 58, 38, 58), WHITE)
     if facing_left:
         im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
     return im.resize((im.width * scale, im.height * scale), Image.Resampling.NEAREST)

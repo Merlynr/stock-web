@@ -15,6 +15,7 @@ from tkinter import messagebox
 from activity import Activity, fit, work_area
 from buddy import KEY, Buddy
 from companion import signal
+from life import Life, outfit
 from pet_data import (
     CST,
     RISK,
@@ -22,10 +23,15 @@ from pet_data import (
     Store,
     address,
     category,
+    diagnose,
     fetch,
     portfolio,
+    retry_delay,
     urgent,
 )
+from preferences import Preferences
+from shell_ui import Tray
+from updater import Updater
 from xiaoman import GRID, INK, MILK, MODES, Pet
 
 RED = "#ad3521"
@@ -66,12 +72,24 @@ def bar(parent):
     return row
 
 
-class Client(Pet):
+class Client(Preferences, Pet):
     def __init__(self, root, store):
         self.store = store
         self.cfg = store.cfg
         self.center = self.settings = self.detail = None
-        self.studio = None
+        self.studio = self.options = self.journal = None
+        self.commands = queue.Queue()
+        self.tray = Tray(self.commands)
+        self.hidden = self.full_hidden = self.in_full = False
+        self.full_check = 0
+        self.errors = 0
+        self.catching_up = False
+        self.checked = "尚未检测"
+        self.sync_status = "等待连接"
+        self.next_minute = time.monotonic() + 60
+        self.life = Life(store.life)
+        self.updater = Updater()
+        self.closing = False
         self.auth_prompted = False
         self.report_status = "等待连接"
         self.trading = self.paused = False
@@ -79,7 +97,7 @@ class Client(Pet):
         self.error = "正在连接…"
         self.scan = self.status = ""
         self.positions, self.watch, self.indices = [], [], []
-        self.mood = Mood()
+        self.mood = Mood(self.cfg)
         self.mode = "bell" if self.store.pending() else "idle"
         self.risk_until = 0
         self.frame = 0
@@ -156,6 +174,8 @@ class Client(Pet):
             messagebox.showerror("小满", "配置保存失败，请检查文件夹写入权限和磁盘空间。", parent=self.root)
 
     def exit(self):
+        self.closing = True
+        self.tray.stop()
         self.buddy.bridge.close()
         self.save()
         self.root.destroy()
@@ -170,6 +190,7 @@ class Client(Pet):
         self.hold_timer = None
         if self.pressed and not self.moved:
             self.stroked = True
+            self.life.record("pet")
             self.activity.play("heart", time.monotonic(), 1.8)
 
     def press(self, e):
@@ -242,6 +263,9 @@ class Client(Pet):
         menu.delete(0, "end")
         for title, cmd in [
             ("小满的情报站", self.open_center),
+            ("设置中心", self.open_options),
+            ("陪伴日记", self.open_diary),
+            ("显示小满" if self.hidden else "隐藏到托盘", self.toggle_hidden),
             ("连接设置", self.configure),
             ("数字分身与资讯", self.buddy.open),
             ("暂停行为感知" if self.cfg["sense"] else "开启行为感知", self.buddy.switch),
@@ -327,6 +351,9 @@ class Client(Pet):
         self.summary()
 
     def tick(self):
+        if self.hidden or self.full_hidden:
+            self.root.after(500, self.tick)
+            return
         if self.risk_until and time.monotonic() >= self.risk_until:
             self.risk_until = 0
             self.update_mood()
@@ -350,6 +377,8 @@ class Client(Pet):
                 or self.detail
                 or self.target
                 or self.studio
+                or self.options
+                or self.journal
             ),
             companion=self.buddy.pose(now),
         )
@@ -372,28 +401,37 @@ class Client(Pet):
         if mode != self.last_pose:
             self.frame = 0
             self.last_pose = mode
-        key = mode, self.frame % 32, walking and self.activity.direction < 0
+        key = (
+            mode,
+            self.frame % 32,
+            walking and self.activity.direction < 0,
+            outfit(self.cfg["outfit"], self.life_date()),
+        )
         if key not in self.cache:
             from PIL import ImageTk
             from xiaoman import draw_pet
 
             self.cache[key] = ImageTk.PhotoImage(
-                draw_pet(mode, key[1] / 16, self.scale.get(), key[2]), master=self.root
+                draw_pet(mode, key[1] / 16, self.scale.get(), key[2], key[3]), master=self.root
             )
             if len(self.cache) > 96:
                 self.cache.popitem(last=False)
         self.cache.move_to_end(key)
         self.canvas.itemconfigure(self.sprite, image=self.cache[key])
-        step = 4 if mode == "nap" else 1
+        step = 4 if mode == "nap" else 2 if mode in ("idle", "offline", "rest") else 1
         self.frame += step
         self.root.after(63 * step, self.tick)
 
     def badge(self):
         count = sum(not a["read"] for a in self.store.rows)
+        if self.tray.count != count:
+            self.tray.badge(count)
         self.canvas.itemconfigure("badge", state="normal" if count else "hidden")
         self.canvas.itemconfigure(self.number, text=str(count) if count < 100 else "99+")
 
     def bubble(self, title, msg, target=None, sticky=False):
+        if self.silent():
+            return
         if self.hide:
             self.root.after_cancel(self.hide)
             self.hide = None
@@ -447,6 +485,8 @@ class Client(Pet):
                 self.bubble(self.status + " · " + self.scan, self.totals())
 
     def alert_tip(self, a):
+        if category(a) in self.cfg["muted_tip"]:
+            return
         self.bubble(
             ("待确认" if urgent(a) else category(a)) + " · " + a.get("name", ""),
             a.get("signal", "点击查看详情") + "  ›",
@@ -461,12 +501,13 @@ class Client(Pet):
         if kind == "scan":
             self.activity.scan_until = time.monotonic() + 1.5
         gen = self.generation
+        cursor = self.store.cursor or "initial"
         base, auth = self.cfg["server"], list(self.store.auth)
 
         def work():
             try:
                 path = {
-                    "state": "/api/monitor/state?pet=1",
+                    "state": "/api/monitor/state?pet=1&cursor=" + cursor,
                     "position": "/api/positions",
                     "market": "/api/market/overview",
                     "scan": "/api/monitor/scan",
@@ -477,7 +518,7 @@ class Client(Pet):
                     raise ValueError("接口字段不完整")
                 self.jobs.put((gen, kind, data, ""))
             except Exception as ex:
-                msg = str(ex) if type(ex) == ValueError else "连接失败，请检查地址或网络"
+                msg = diagnose(ex)
                 self.jobs.put((gen, kind, {}, msg))
 
         threading.Thread(target=work, daemon=True).start()
@@ -486,6 +527,9 @@ class Client(Pet):
         # Keep optional companion integrations independent of the stock poll.
         now = time.monotonic()
         try:
+            self.desktop_poll(now)
+            if self.closing:
+                return
             self.buddy.poll(now)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, tk.TclError):
             self.buddy.sample_error = True
@@ -503,7 +547,8 @@ class Client(Pet):
             self.next_poll = time.monotonic() + 30
             self.summary()
         finally:
-            self.root.after(250, self.pump)
+            if not self.closing:
+                self.root.after(500 if self.hidden or self.full_hidden else 250, self.pump)
 
     def receive(self, kind, data, msg):
         now = time.monotonic()
@@ -516,7 +561,7 @@ class Client(Pet):
             self.market_error = "指数暂不可用" if msg or not data.get("indices") else ""
             self.indices = data.get("indices", [])
             sh = next((q for q in self.indices if q.get("code") == "000001"), None)
-            if self.trading and not self.error and sh and sh.get("pct", 0) <= -1:
+            if self.trading and not self.error and sh and sh.get("pct", 0) <= -self.cfg["market_drop"]:
                 today = datetime.now(CST).date().isoformat()
                 if not any(a["kind"] == "market" and a["date"] == today for a in self.store.rows):
                     self.ingest(
@@ -527,7 +572,7 @@ class Client(Pet):
                                 name="上证指数",
                                 signal="大盘走弱",
                                 pct=sh["pct"],
-                                detail="上证指数日涨跌幅达到或低于 -1%",
+                                detail=f"上证指数日涨跌幅达到或低于 -{self.cfg['market_drop']:g}%",
                             )
                         ]
                     )
@@ -537,19 +582,22 @@ class Client(Pet):
             self.positions = data.get("list", [])
             self.update_mood()
         else:
+            self.checked = datetime.now().strftime("%H:%M:%S")
             previous_error = self.error
             self.error = msg
             self.next_poll = now + self.cfg["poll_seconds"]
             if msg:
-                self.next_poll = now + max(60, self.cfg["poll_seconds"])
+                self.errors += 1
+                self.next_poll = now + retry_delay(self.errors, self.cfg["poll_seconds"])
                 self.mode = "bell" if self.store.pending() else "offline"
                 self.summary()
                 self.render()
                 if msg.startswith("需要授权") and not self.auth_prompted:
                     self.auth_prompted = True
-                    if not self.settings and not self.snooze:
+                    if not self.settings and not self.snooze and not self.silent():
                         self.configure()
                 return
+            self.errors = 0
             if not self.trading and data.get("trading_session"):
                 self.next_market = 0
             self.trading = bool(data.get("trading_session"))
@@ -569,7 +617,7 @@ class Client(Pet):
             if snap and time.time() - snap["ts"] < 240:
                 self.positions = snap["positions"]
                 self.pos_error = ""
-            else:
+            elif not self.catching_up:
                 self.launch("position")
             self.report_status = (
                 "服务端读取简报失败"
@@ -578,13 +626,40 @@ class Client(Pet):
                 if "reports" in data
                 else "需升级服务端才能接收简报"
             )
-            self.ingest(data["alerts"] + data.get("reports", []), bool(previous_error))
+            feed = data.get("feed")
+            live = data["alerts"] + data.get("reports", [])
+            if feed:
+                self.store.gap |= bool(feed["gap"])
+                self.sync_status = (
+                    "历史记录有缺口，请查看设置"
+                    if self.store.gap
+                    else "正在补发"
+                    if feed["more"]
+                    else "消息已同步"
+                )
+                if feed["more"]:
+                    self.next_poll = now + 1
+                self.ingest(
+                    live + feed["items"],
+                    bool(previous_error),
+                    replay=self.catching_up or feed["more"],
+                    cursor=feed["cursor"],
+                )
+                self.catching_up = feed["more"]
+            else:
+                self.sync_status = "补发暂不可用" if data.get("feed_error") else "旧服务端仅返回最近 80 条"
+                self.ingest(live, bool(previous_error))
         self.render()
 
-    def ingest(self, alerts, reconnected=False):
+    def ingest(self, alerts, reconnected=False, replay=False, cursor=None):
         before = len(self.store.rows)
         new = self.store.merge(alerts)
-        recent = {a["kind"] for a in new if time.time() - a["received"] < 180}
+        # Live alerts appear on every page. Only surface them on the first page.
+        fresh = [a for a in new if time.time() - a["received"] < 180 and (not replay or not a.get("uid"))]
+        if fresh:
+            row = self.life.row
+            row["alerts"] = row.get("alerts", 0) + len(fresh)
+        recent = {a["kind"] for a in fresh}
         now = time.monotonic()
         if recent & RISK or any(a["kind"] in RISK for a in self.store.pending()):
             self.activity.cancel(now)
@@ -595,15 +670,29 @@ class Client(Pet):
                 self.activity.play("coins", now, 2)
             elif "dataset_admitted" in recent and not self.store.pending():
                 self.activity.play("flag", now, 3)
-        if new or self.store.report_updated or before != len(self.store.rows):
+        moved = cursor is not None and cursor != self.store.cursor
+        if moved:
+            self.store.cursor = cursor
+        if moved or new or self.store.report_updated or before != len(self.store.rows):
             self.save()
         self.badge()
         self.update_mood()
-        if self.store.pending() or reconnected or before > len(self.store.rows):
+        if (
+            (self.store.pending() and (new or not self.target))
+            or reconnected
+            or before > len(self.store.rows)
+        ):
             self.summary()
-        if new and not self.snooze and not self.store.pending():
-            self.alert_tip(new[0])
-        if new and self.cfg["sound"] and (not self.snooze or any(map(urgent, new))):
+        tips = [a for a in fresh if category(a) not in self.cfg["muted_tip"]]
+        if tips and not self.snooze and not self.store.pending():
+            self.alert_tip(tips[0])
+        if (
+            self.cfg["sound"]
+            and not self.silent()
+            and any(
+                category(a) not in self.cfg["muted_sound"] and (not self.snooze or urgent(a)) for a in fresh
+            )
+        ):
             winsound.MessageBeep()
 
     def update_mood(self):
@@ -615,7 +704,7 @@ class Client(Pet):
             mode = "offline"
         elif not self.trading:
             mode = "nap"
-            self.mood = Mood()
+            self.mood = Mood(self.cfg)
         elif self.paused:
             mode = "idle"
         elif self.sample and isinstance(self.sample, (int, float)) and time.time() - self.sample > 300:
@@ -632,7 +721,9 @@ class Client(Pet):
                 self.jump_until = time.monotonic() + 2
             self.frame = 0
             if mode in ("jump", "eat", "market", "watch") and not self.snooze and not self.target:
-                self.bubble(MODES[mode][0], MODES[mode][1])
+                group = {"jump": "持仓", "eat": "持仓", "market": "大盘", "watch": "自选"}[mode]
+                if group not in self.cfg["muted_tip"]:
+                    self.bubble(MODES[mode][0], MODES[mode][1])
         self.mode = mode
 
     def close(self, which):
@@ -650,6 +741,10 @@ class Client(Pet):
         w.protocol("WM_DELETE_WINDOW", lambda: self.close(which))
         w.bind("<Escape>", lambda e: self.close(which))
         left, top, right, bottom = self.area
+        # Tk positive font sizes follow display DPI, unlike fixed pixel geometry.
+        ratio = max(1.0, self.root.winfo_fpixels("1i") / 96)
+        width = min(right - left - 20, round(width * max(1, ratio * 0.81)))
+        height = min(bottom - top - 56, round(height * max(1, ratio * 0.82)))
         x, y = self.root.winfo_x(), self.root.winfo_y()
         x = x - width - 10 if x - left > width + 10 else x + self.root.winfo_width() + 6
         y += self.root.winfo_height() - 43 - height
@@ -697,11 +792,14 @@ class Client(Pet):
                 ):
                     return
                 self.store.rows.clear()
+                self.catching_up = False
+                self.store.cursor = ""
+                self.store.gap = False
                 self.store.feeds.clear()
                 self.close("detail")
                 self.close("center")
                 self.positions, self.indices, self.watch = [], [], []
-                self.mood = Mood()
+                self.mood = Mood(self.cfg)
                 self.badge()
             self.cfg["server"] = server
             self.store.auth = auth
@@ -730,7 +828,7 @@ class Client(Pet):
         head = bar(w)
         label(head, "小满的情报站", size=14).pack(side="left")
         for title, cmd in [
-            ("设置", self.configure),
+            ("设置", self.open_options),
             ("扫描", lambda: self.launch("scan")),
             ("打开网站", self.website),
         ]:
@@ -804,6 +902,8 @@ class Client(Pet):
         for name, b in self.tabs.items():
             b.config(bg=GOLD if self.page == name else MILK)
         status = self.error + " · 以下为缓存" if self.error else f"{self.status}  ·  扫描 {self.scan}"
+        if self.store.gap:
+            status += " · 离线记录有缺口"
         day = ""
         today = datetime.now(CST).date().isoformat()
         report = next(
@@ -988,6 +1088,15 @@ class Client(Pet):
 
 
 def main():
+    import updater
+
+    if sys.argv[1:] == ["--install"]:
+        updater.install()
+        return
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except AttributeError:
+        pass
     if len(sys.argv) > 1 and sys.argv[1] == "--event":
         raise SystemExit(0 if len(sys.argv) == 3 and signal(KEY, sys.argv[2]) else 1)
     mutex = ctypes.windll.kernel32.CreateMutexW
@@ -1006,8 +1115,11 @@ def main():
         )
         root.destroy()
         return
-    Client(root, store)
+    app = Client(root, store)
+    if app.cfg["tray"]:
+        app.enable_tray()
     root.deiconify()
+    root.after(1200, lambda: updater.started(app))
     root.mainloop()
 
 

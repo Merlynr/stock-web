@@ -4,6 +4,8 @@ import base64
 import ctypes as ct
 import json
 import os
+import socket
+import ssl
 import sys
 import tempfile
 import time
@@ -20,6 +22,18 @@ DEFAULT = dict(
     sound=True,
     pet_scale=2,
     roaming=False,
+    tray=True,
+    quiet=False,
+    fullscreen=True,
+    hide_full=False,
+    muted_sound=[],
+    muted_tip=[],
+    outfit="自动",
+    updates=False,
+    swing=0.3,
+    watch_drop=2.0,
+    market_drop=1.0,
+    confirmations=2,
     sense=False,
     titles=False,
     learn=False,
@@ -107,12 +121,30 @@ class Store:
         self.cfg = DEFAULT.copy()
         self.auth = ["", ""]
         self.rows = []
+        self.cursor = ""
+        self.gap = False
+        self.life = {}
         self.routine = {}
         self.feeds = []
         self.cfg.update(excluded=[], keywords=[], rules={})
         if self.path.exists():
             obj = json.loads(self.path.read_text("utf-8-sig"))
             self.cfg.update({k: obj[k] for k in DEFAULT if k in obj})
+            for k in ("swing", "market_drop", "watch_drop", "confirmations"):
+                try:
+                    val = type(DEFAULT[k])(self.cfg[k])
+                    if not (0.01 <= val <= (10 if k == "confirmations" else 100)):
+                        raise ValueError
+                    self.cfg[k] = val
+                except (ValueError, TypeError, OverflowError):
+                    self.cfg[k] = DEFAULT[k]
+            for k in ("muted_sound", "muted_tip"):
+                if not isinstance(self.cfg[k], list):
+                    self.cfg[k] = []
+            for k in ("tray", "quiet", "hide_full", "fullscreen", "updates"):
+                self.cfg[k] = self.cfg[k] is True
+            if not isinstance(self.cfg["outfit"], str):
+                self.cfg["outfit"] = "自动"
             self.cfg["roaming"] = self.cfg["roaming"] is True
             for key in ("sense", "titles", "learn", "events", "news_notify"):
                 self.cfg[key] = self.cfg[key] is True
@@ -128,6 +160,7 @@ class Store:
                 self.cfg[k] = max(15, min(3600, int(self.cfg[k])))
             if obj.get("protected"):
                 vault = json.loads(zlib.decompress(protect(base64.b64decode(obj["protected"]), True)))
+                self.life = vault.get("life", {})
                 self.routine = vault.get("routine", {})
                 self.cfg.update(
                     excluded=vault.get("excluded", []),
@@ -138,6 +171,8 @@ class Store:
                     self.feeds = vault.get("feeds", [])
                     self.auth = vault["auth"]
                     self.rows = vault["rows"]
+                    self.cursor = vault.get("cursor", "")
+                    self.gap = vault.get("gap", False)
         self.merge([])
         self.save()
 
@@ -146,6 +181,9 @@ class Store:
             server=self.cfg["server"],
             auth=self.auth,
             rows=self.rows,
+            cursor=self.cursor,
+            gap=self.gap,
+            life=self.life,
             routine=self.routine,
             feeds=self.feeds,
             excluded=self.cfg["excluded"],
@@ -174,6 +212,7 @@ class Store:
     def merge(self, alerts, now=None):
         now = now or time.time()
         self.rows = [a for a in self.rows if now - a["received"] < 30 * 86400]
+        uids = {a["uid"] for a in self.rows if a.get("uid")}
         keys = {a["id"] for a in self.rows}
         existing = {a["id"]: a for a in self.rows if category(a) == "简报"}
         self.report_updated = False
@@ -191,6 +230,10 @@ class Store:
                 if old and ts > old["received"]:
                     old.update(a, received=ts, time=datetime.fromtimestamp(ts, CST).strftime("%H:%M:%S"))
                     self.report_updated = True
+            if a.get("uid") in uids:
+                continue
+            if a.get("uid"):
+                uids.add(a["uid"])
             if key in keys:
                 continue
             keys.add(key)
@@ -242,9 +285,36 @@ def fetch(server, auth, path, post=False):
                 raise ValueError("服务返回异常")
             return obj
     except error.HTTPError as exc:
-        if exc.code in (301, 302, 303, 307, 308, 401, 403):
-            raise ValueError("需要授权，右键打开连接设置") from exc
+        if exc.code in (301, 302, 303, 307, 308):
+            raise ValueError("需要授权 · 登录跳转，请检查站点地址和访问策略") from exc
+        if exc.code == 401:
+            raise ValueError("需要授权 · 401，请核对服务令牌及有效期") from exc
+        if exc.code == 403:
+            raise ValueError("需要授权 · 403，请核对访问策略与服务令牌权限") from exc
         raise ValueError(f"服务异常 HTTP {exc.code}") from exc
+
+
+def diagnose(exc):
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return "证书验证失败，请核对域名、证书和系统时间"
+    if isinstance(reason, ssl.SSLError):
+        return "TLS 连接失败，请检查 HTTPS 设置"
+    if isinstance(reason, TimeoutError):
+        return "请求超时，请检查网络和后端响应"
+    if isinstance(reason, socket.gaierror):
+        return "域名解析失败，请检查地址和 DNS"
+    if isinstance(reason, ConnectionRefusedError):
+        return "连接被拒绝，请检查端口和服务状态"
+    if type(exc) == ValueError:
+        return str(exc)
+    if isinstance(exc, json.JSONDecodeError):
+        return "接口未返回有效 JSON，请核对服务版本"
+    return "连接失败，请检查地址或网络"
+
+
+def retry_delay(errors, base):
+    return max(base, min(900, max(15, base) * 2 ** min(errors, 6)))
 
 
 def portfolio(rows):
@@ -261,7 +331,8 @@ def portfolio(rows):
 
 
 class Mood:
-    def __init__(self):
+    def __init__(self, cfg=None):
+        self.cfg = cfg or DEFAULT
         self.samples = []
         self.mode = self.candidate = "idle"
         self.count = 0
@@ -278,16 +349,18 @@ class Mood:
         self.samples = (self.samples + [(basket, total[1] if total else None)])[-4:]
         delta = total[1] - self.samples[0][1] if total else 0
         mode = "idle"
-        if delta <= -0.3:
+        if delta <= -self.cfg["swing"]:
             mode = "eat"
-        elif delta >= 0.3:
+        elif delta >= self.cfg["swing"]:
             mode = "jump"
-        elif any(w.get("price", 0) > 0 and w.get("pct", 0) <= -2 for w in watch):
+        elif any(w.get("price", 0) > 0 and w.get("pct", 0) <= -self.cfg["watch_drop"] for w in watch):
             mode = "watch"
-        elif any(i.get("code") == "000001" and i.get("pct", 0) <= -1 for i in indices):
+        elif any(
+            i.get("code") == "000001" and i.get("pct", 0) <= -self.cfg["market_drop"] for i in indices
+        ):
             mode = "market"
         self.count = self.count + 1 if self.candidate == mode else 1
         self.candidate = mode
-        if self.count >= 2:
+        if self.count >= self.cfg["confirmations"]:
             self.mode = mode
         return self.mode

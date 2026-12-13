@@ -59,7 +59,7 @@ class PetTests(unittest.TestCase):
             s.auth = ["id", "test-secret"]
             s.merge([dict(kind="pos_sl", detail="test-detail", event_ts=time.time())])
             s.save()
-            raw = path.read_text()
+            raw = path.read_text(encoding="utf8")
             self.assertNotIn("test-secret", raw)
             self.assertNotIn("test-detail", raw)
             self.assertEqual(pd.Store(path).pending()[0]["detail"], "test-detail")
@@ -89,7 +89,7 @@ class MenuTests(unittest.TestCase):
                     # Windows delivers the selected command after tk_popup returns.
                     app.menu.invoke("连接设置")
                     self.assertIsNotNone(app.settings)
-                    self.assertEqual(app.menu.index("end"), 10)
+                    self.assertEqual(app.menu.index("end"), 13)
                     app.close("settings")
                 self.assertEqual(popup.call_count, 2)
                 app.menu.invoke("开启自由活动")

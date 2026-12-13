@@ -1557,6 +1557,17 @@ def _daily_loop():
         time.sleep(60)
 
 
+def _pet_feed(qs):
+    if "cursor" not in qs:
+        return {}
+    try:
+        cursor = qs["cursor"][0]
+        return {"feed": assistant.replay("" if cursor == "initial" else cursor, datetime.now(_CST))}
+    except Exception:
+        logging.exception("消息增量同步失败")
+        return {"feed_error": True}
+
+
 def _pet_reports():
     try:
         return {"reports": assistant.reports(datetime.now(_CST))}
@@ -1710,6 +1721,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 "last_scan": last_scan,
                 **({"pet_scan": pet_scan} if pet_scan else {}),
                 **(_pet_reports() if qs.get("pet")==["1"] else {}),
+                **(_pet_feed(qs) if qs.get("pet")==["1"] else {}),
                 "pool": pool_copy,
                 "alerts": alerts_copy,
                 "sector_snapshots": (cache_get("monitor:pool_data", float("inf")) or {}).get("sector_snapshots", {}),

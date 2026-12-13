@@ -1,0 +1,330 @@
+"""Settings, tray and diary. All widget operations run on Tk's main loop."""
+
+import time
+import tkinter as tk
+import winsound
+from datetime import date
+from tkinter import messagebox, ttk
+
+from buddy import FONT, GREEN, PAPER, button, text
+from companion import LABELS
+from life import OUTFITS
+from pet_data import DEFAULT, Mood
+from shell_ui import fullscreen, startup
+from updater import VERSION
+
+GROUPS = ("持仓", "自选", "大盘", "推荐", "异动", "简报", "资讯")
+LIMITS = {
+    "swing": ("组合浮盈率变化（百分点）", 0.01, 100),
+    "market_drop": ("上证跌幅（%）", 0.01, 100),
+    "watch_drop": ("自选跌幅（%）", 0.01, 100),
+    "confirmations": ("连续确认次数", 1, 10),
+    "poll_seconds": ("盘中轮询（秒）", 15, 3600),
+    "rest_seconds": ("休市轮询（秒）", 15, 3600),
+}
+
+
+def validate(values):
+    out = {}
+    for k, (title, lo, hi) in LIMITS.items():
+        try:
+            n = type(DEFAULT[k])(values[k])
+        except (ValueError, TypeError):
+            raise ValueError(title + " 请填写有效数值") from None
+        if not lo <= n <= hi:
+            raise ValueError(f"{title} 范围为 {lo} 至 {hi}")
+        out[k] = n
+    return out
+
+
+class Preferences:
+    @staticmethod
+    def life_date():
+        return date.today()
+
+    def enable_tray(self):
+        try:
+            self.tray.start()
+            self.tray.count = -1
+            self.badge()
+        except Exception:
+            self.tray.stop()
+            messagebox.showwarning("小满", "托盘启动失败，保留桌面显示。", parent=self.root)
+
+    def toggle_hidden(self):
+        if not self.tray.icon:
+            self.enable_tray()
+            if not self.tray.icon:
+                return
+            self.cfg["tray"] = True
+            self.save()
+        if not self.tray.icon.visible:
+            icon = self.tray.icon
+            self.root.after(
+                500, lambda: self.toggle_hidden() if self.tray.icon is icon and icon.visible else None
+            )
+        else:
+            self.hidden = not self.hidden
+            self.visibility()
+
+    def visibility(self):
+        if self.hidden or self.full_hidden:
+            self.root.withdraw()
+        else:
+            self.root.deiconify()
+            self.root.lift()
+            self.constrain()
+
+    def silent(self):
+        return (
+            self.hidden
+            or self.full_hidden
+            or self.cfg["quiet"]
+            or (self.in_full and self.cfg["fullscreen"])
+        )
+
+    def notify_news(self, new):
+        if self.silent():
+            return
+        if "资讯" not in self.cfg["muted_tip"]:
+            self.bubble("小满读报 · " + new["source"], new["title"], {"news_id": new["id"]})
+        if self.cfg["sound"] and "资讯" not in self.cfg["muted_sound"]:
+            winsound.MessageBeep()
+
+    def desktop_poll(self, now):
+        while not self.commands.empty():
+            cmd = self.commands.get_nowait()
+            if cmd == "exit":
+                self.exit()
+                return
+            if cmd == "toggle":
+                self.toggle_hidden()
+            else:
+                self.hidden = False
+                self.visibility()
+                (self.open_center if cmd == "center" else self.open_options)()
+        if now >= self.full_check:
+            self.full_check = now + 1.5
+            self.in_full = fullscreen() if self.cfg["fullscreen"] or self.cfg["hide_full"] else False
+            hide = self.in_full and self.cfg["hide_full"]
+            if hide != self.full_hidden:
+                self.full_hidden = hide
+                self.visibility()
+            if self.silent() and self.canvas.itemcget("tip", "state") != "hidden":
+                self.hide_tip()
+            if str(date.today()) != self.life.today:
+                self.life.visit(date.today())
+                self.save()
+            if now >= self.next_minute:
+                self.next_minute = now + 60
+                self.life.record("minute")
+                if self.life.row["minutes"] % 10 == 0:
+                    self.save()
+            if (
+                date.today().strftime("%m-%d") == "05-20"
+                and not self.life.row.get("birthday")
+                and not self.silent()
+                and not self.target
+                and not self.error
+                and not self.snooze
+            ):
+                self.life.row["birthday"] = True
+                self.activity.play("heart", now, 4)
+                self.bubble("5 月 20 日 · 小满生日", "陪我一起许个愿吧！")
+                self.save()
+            self.updater.poll(self, now)
+
+    def open_diary(self):
+        w = self.window("journal", "小满 · 陪伴日记", 510, 445)
+        top = tk.StringVar(w)
+        awards = tk.StringVar(w)
+        text(w, "小满的成长手帐   ·   5 月 20 日生日", True)
+        for var in (top, awards):
+            tk.Label(w, textvariable=var, bg=PAPER, fg=GREEN, font=(FONT, 10)).pack(pady=4)
+        row = tk.Frame(w, bg=PAPER)
+        row.pack(pady=6)
+        box = tk.Text(
+            w, wrap="word", bg="#fffdf7", fg="#512e25", relief="flat", font=(FONT, 10), padx=12, pady=12
+        )
+        box.pack(fill="both", expand=True, padx=15, pady=10)
+
+        def refresh(event=None):
+            if event:
+                self.life.record(event)
+                self.save()
+            a, b = self.life.describe(self.mode)
+            top.set(a)
+            awards.set("成就  ·  " + b)
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.insert("end", self.life.diary(self.buddy.routine.buckets, LABELS))
+            box.configure(state="disabled")
+
+        for label, fn in [
+            ("今日已复盘", lambda: refresh("review")),
+            ("已执行计划", lambda: refresh("plan")),
+            ("刷新", refresh),
+        ]:
+            button(row, label, fn).pack(side="left", padx=4)
+        refresh()
+
+    def open_options(self):
+        w = self.window("options", "小满 · 设置中心", 540, 460)
+        nav = ttk.Notebook(w)
+        nav.pack(fill="both", expand=True, padx=10, pady=10)
+        pages = []
+        for name in ("日常与外观", "行情", "消息通知", "连接诊断", "版本更新"):
+            panel = tk.Frame(nav, bg=PAPER)
+            nav.add(panel, text=name)
+            pages.append(panel)
+        basic, market, alerts, network, version = pages
+        values = {}
+
+        def check(container, key, title, initial=None):
+            v = values[key] = tk.BooleanVar(w, self.cfg.get(key) if initial is None else initial)
+            tk.Checkbutton(
+                container, text=title, variable=v, bg=PAPER, activebackground=PAPER, font=(FONT, 10)
+            ).pack(anchor="w", padx=12)
+
+        def line(parent):
+            f = tk.Frame(parent, bg=PAPER)
+            f.pack(fill="x", padx=12, pady=5)
+            return f
+
+        try:
+            before = startup()
+        except OSError:
+            before = False
+        check(basic, "startup", "登录 Windows 时启动", before)
+        for k, title in (
+            ("tray", "在系统托盘显示小满"),
+            ("roaming", "允许自由活动"),
+            ("privacy", "隐藏金额和提醒正文"),
+            ("hide_full", "全屏应用运行时隐藏桌宠"),
+        ):
+            check(basic, k, title)
+        row = line(basic)
+        scale = tk.StringVar(w, ("迷你", "适中", "原版")[self.scale.get() - 1])
+        costume = tk.StringVar(w, self.cfg["outfit"])
+        for title, var, choices in (("大小", scale, ("迷你", "适中", "原版")), ("装扮", costume, OUTFITS)):
+            tk.Label(row, text=title, bg=PAPER).pack(side="left", padx=6)
+            ttk.Combobox(row, textvariable=var, values=choices, width=12, state="readonly").pack(
+                side="left"
+            )
+        row = line(basic)
+        for title, fn in (
+            ("陪伴日记", self.open_diary),
+            ("数字分身", self.buddy.open),
+            ("资讯订阅", lambda: self.buddy.open(3)),
+        ):
+            button(row, title, fn).pack(side="left", padx=3)
+        text(basic, "自动装扮会在生日、元旦和圣诞节换装。")
+        for k, (title, lo, hi) in LIMITS.items():
+            row = line(market)
+            tk.Label(row, text=title, bg=PAPER, width=25, anchor="w", font=(FONT, 10)).pack(side="left")
+            v = values[k] = tk.StringVar(w, str(self.cfg[k]))
+            ttk.Entry(row, textvariable=v, width=9).pack(side="left")
+            tk.Label(row, text=f"  {lo} – {hi}", bg=PAPER).pack(side="left")
+        button(market, "恢复行情默认值", lambda: [values[k].set(DEFAULT[k]) for k in LIMITS]).pack()
+        text(market, "仅影响本机。止盈止损直接提醒，不等连续确认。")
+        for k, label in (
+            ("quiet", "手动免打扰"),
+            ("fullscreen", "全屏时免打扰"),
+            ("sound", "开启提醒声音"),
+        ):
+            check(alerts, k, label)
+        grid = line(alerts)
+        groups = {}
+        for i, key in enumerate(GROUPS):
+            tk.Label(grid, text=key, bg=PAPER, width=14).grid(row=i, column=0)
+            for j, (k, title) in enumerate((("muted_sound", "声音"), ("muted_tip", "气泡")), 1):
+                v = groups[k, key] = tk.BooleanVar(w, key not in self.cfg[k])
+                tk.Checkbutton(grid, text=title, bg=PAPER, variable=v).grid(row=i, column=j, padx=13)
+        text(alerts, "免打扰仍保留消息和待确认状态。资讯另需开启订阅提示。")
+        status = tk.StringVar(w)
+        text(network, "连接与消息同步", True)
+        tk.Label(
+            network,
+            textvariable=status,
+            wraplength=440,
+            justify="left",
+            bg=PAPER,
+            fg=GREEN,
+            font=(FONT, 10),
+        ).pack(padx=10, pady=12)
+
+        def acknowledge():
+            self.store.gap = False
+            self.sync_status = "等待下次同步"
+            self.save()
+            self.refresh()
+
+        row = line(network)
+        for title, fn in (
+            ("测试连接", self.refresh),
+            ("连接设置", self.configure),
+            ("已知晓缺口", acknowledge),
+        ):
+            button(row, title, fn).pack(side="left", padx=4)
+        text(network, "长时间离线或服务重置时可能无法补齐历史消息。")
+        text(version, "小满  ·  Windows x64  ·  " + VERSION, True)
+        check(version, "updates", "每天自动检查并下载签名更新，安装前确认")
+        update_status = tk.StringVar(w)
+        tk.Label(
+            version, textvariable=update_status, bg=PAPER, fg=GREEN, wraplength=420, font=(FONT, 10)
+        ).pack(pady=15)
+        button(version, "检查更新", lambda: self.updater.check(self)).pack()
+        text(version, "更新来自已配置的 HTTPS 服务。只接受签名验证通过的新版本。")
+
+        def update():
+            if self.options is not w:
+                return
+            wait = max(0, int(self.next_poll - time.monotonic()))
+            status.set(
+                f"上次检测  {self.checked}   ·   "
+                + ("检测中" if "state" in self.busy else f"{wait} 秒后重试" if self.error else "已连接")
+                + "\n"
+                + (self.error or self.status)
+                + "\n"
+                + self.sync_status
+            )
+            update_status.set(self.updater.status)
+            w.after(800, update)
+
+        update()
+
+        def save():
+            try:
+                changes = validate({k: values[k].get() for k in LIMITS})
+                if values["startup"].get() != before:
+                    startup(not before)
+            except (ValueError, OSError) as exc:
+                messagebox.showerror("无法保存", str(exc), parent=w)
+                return
+            for k, v in values.items():
+                if k not in LIMITS and k != "startup":
+                    changes[k] = v.get()
+            for k in ("muted_sound", "muted_tip"):
+                changes[k] = [key for key in GROUPS if not groups[k, key].get()]
+            self.cfg.update(changes, outfit=costume.get())
+            self.scale.set(("迷你", "适中", "原版").index(scale.get()) + 1)
+            self.resize_pet()
+            self.cache.clear()
+            self.mood = Mood(self.cfg)
+            self.activity.cancel(time.monotonic())
+            if self.cfg["tray"]:
+                self.enable_tray()
+            else:
+                self.hidden = False
+                self.visibility()
+                self.tray.stop()
+            self.hide_tip()
+            self.close("detail")
+            self.save()
+            self.render()
+            self.refresh()
+            self.close("options")
+
+        row = line(w)
+        button(row, "保存设置", save).pack(side="right")
+        button(row, "取消", lambda: self.close("options")).pack(side="right", padx=8)

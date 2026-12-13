@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "PyInstaller",
             "--onefile",
             "--windowed",
+            "--hidden-import=pystray._win32",
             "--noconfirm",
             "--clean",
             "--name",

@@ -129,9 +129,53 @@ def record_alerts(alerts, now):
     if not alerts:
         return
     with journal() as con:
+        init_feed(con)
         for a in alerts:
             key = f"{a['code']}:{a['kind']}:{a['event_ts']}"
-            put(con, stamp(now), "alert", key, dict(kind=a["kind"], code=a["code"]))
+            if put(con, stamp(now), "alert", key, dict(kind=a["kind"], code=a["code"])):
+                con.execute(
+                    "INSERT INTO alert_feed(day,data) VALUES (?,?)",
+                    (stamp(now), json.dumps(a, ensure_ascii=False)),
+                )
+        con.execute("DELETE FROM alert_feed WHERE day < ?", (stamp(now - timedelta(days=30)),))
+
+
+def init_feed(con):
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS alert_feed(seq INTEGER PRIMARY KEY AUTOINCREMENT,day TEXT,data TEXT)"
+    )
+    con.execute("CREATE TABLE IF NOT EXISTS feed_meta(id INTEGER PRIMARY KEY,epoch TEXT)")
+    if not con.execute("SELECT 1 FROM feed_meta").fetchone():
+        con.execute("INSERT OR IGNORE INTO feed_meta VALUES(1,?)", (uuid4().hex,))
+
+
+def replay(cursor, now):
+    """A new epoch distinguishes a reset database from a normal restart."""
+    with journal() as con:
+        con.execute("BEGIN")
+        init_feed(con)
+        epoch = con.execute("SELECT epoch FROM feed_meta").fetchone()[0]
+        latest = con.execute("SELECT seq FROM sqlite_sequence WHERE name='alert_feed'").fetchone()
+        end = latest[0] if latest else 0
+        cutoff = stamp(now - timedelta(days=30))
+        first = (
+            con.execute("SELECT min(seq) FROM alert_feed WHERE day>=?", (cutoff,)).fetchone()[0] or end + 1
+        )
+        token, _, raw = cursor.partition(".")
+        start = int(raw) if raw.isdecimal() and len(raw) <= 19 else -1
+        gap = bool(cursor) and (token != epoch or not first - 1 <= start <= end)
+        if gap or not cursor:
+            start = first - 1
+        rows = con.execute(
+            "SELECT seq,data FROM alert_feed WHERE seq>? AND day>=? ORDER BY seq LIMIT 101", (start, cutoff)
+        ).fetchall()
+        batch = [dict(json.loads(data), uid=f"{epoch}.{seq}") for seq, data in rows[:100]]
+        return dict(
+            cursor=batch[-1]["uid"] if batch else f"{epoch}.{start}",
+            items=batch,
+            more=len(rows) > 100,
+            gap=gap,
+        )
 
 
 def warnings(positions, quotes, industries, sectors, now):

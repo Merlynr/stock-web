@@ -20,3 +20,8 @@ trade_reviews.json
 # Xiaoman portable client
 Xiaoman.json
 /desktop_widget/dist/
+*.dpapi
+*.sqlite3
+*.sqlite3-*
+.xm-update-*/
+xiaoman-release/
