@@ -24,6 +24,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from email.mime.text import MIMEText
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -68,6 +69,10 @@ _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, Any]] = {}
 _AUTO_BACKFILL_LOCK = threading.Lock()
 _AUTO_BACKFILL_DONE = False
+MARKET_CACHE_SECONDS = 60
+NEWS_CACHE_SECONDS = 60
+KLINE_CACHE_SECONDS = 5 * 60
+_NEWS_REFRESH_LOCK = threading.Lock()
 
 POSITIVE_WORDS = (
     "利好", "突破", "涨停", "增持", "回购", "中标", "大单", "净流入", "支持",
@@ -208,7 +213,7 @@ def classify_emotion(pool: list[dict[str, Any]], indices: list[dict[str, Any]]) 
 def get_market_overview(date_str: str) -> dict[str, Any]:
     global _AUTO_BACKFILL_DONE
     cache_key = f"market:{date_str}"
-    cached = cache_get(cache_key, 30.0)
+    cached = cache_get(cache_key, MARKET_CACHE_SECONDS)
     if cached is not None:
         return cached
 
@@ -224,8 +229,11 @@ def get_market_overview(date_str: str) -> dict[str, Any]:
                 except Exception:
                     pass
 
-    indices = fetch_indices()
-    pool = fetch_zt_pool(date_str)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        indices_request = executor.submit(fetch_indices)
+        pool_request = executor.submit(fetch_zt_pool, date_str)
+        indices = indices_request.result()
+        pool = pool_request.result()
     emotion = classify_emotion(pool, indices)
     try:
         tracked = phase_tracker.update_and_classify(date_str, emotion)
@@ -370,17 +378,29 @@ def fetch_ths_news() -> list[dict[str, Any]]:
 
 
 def get_news(limit: int = 40) -> dict[str, Any]:
-    cached = cache_get("news:latest", 30.0)
-    if cached is not None:
-        return cached
+    cached = cache_get("news:latest", NEWS_CACHE_SECONDS)
+    if cached is None:
+        with _NEWS_REFRESH_LOCK:
+            cached = cache_get("news:latest", NEWS_CACHE_SECONDS)
+            if cached is None:
+                snapshot = _fetch_news_snapshot()
+                previous = cache_get("news:latest", float("inf"))
+                if not snapshot["list"] and snapshot["errors"] and previous and previous["list"]:
+                    snapshot = {**previous, "errors": snapshot["errors"], "stale": True}
+                cached = cache_set("news:latest", snapshot)
+    return {**cached, "list": cached["list"][:limit]}
 
+
+def _fetch_news_snapshot() -> dict[str, Any]:
     merged: list[dict[str, Any]] = []
     errors: dict[str, str] = {}
-    for name, fn in (("sina", fetch_sina_news), ("ths", fetch_ths_news)):
-        try:
-            merged.extend(fn())
-        except Exception as e:
-            errors[name] = str(e)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        requests = {"sina": executor.submit(fetch_sina_news), "ths": executor.submit(fetch_ths_news)}
+        for name, request in requests.items():
+            try:
+                merged.extend(request.result())
+            except Exception as e:
+                errors[name] = str(e)
 
     # 指纹去重并按时间倒序
     seen: set[str] = set()
@@ -393,12 +413,30 @@ def get_news(limit: int = 40) -> dict[str, Any]:
         seen.add(fp)
         deduped.append(item)
 
-    res = {
+    return {
         "updated_at": datetime.now().strftime("%H:%M:%S"),
         "errors": errors,
-        "list": deduped[:limit],
+        "stale": False,
+        "list": deduped,
     }
-    return cache_set("news:latest", res)
+
+
+def get_cached_kline(code: str, days: int = 130, timeout: float = 10.0) -> list[dict[str, Any]]:
+    code = strategy_backtest._norm_code(code)
+    if not code:
+        return []
+    key = f"kline:{code}:{days}"
+    cached = cache_get(key, KLINE_CACHE_SECONDS)
+    if cached is not None:
+        return cached
+    rows = strategy_backtest.fetch_kline(code, days=days, timeout=timeout)
+    if rows:
+        with _CACHE_LOCK:
+            _CACHE[key] = (time.time(), rows)
+            keys = sorted((key for key in _CACHE if key.startswith("kline:")), key=lambda key: _CACHE[key][0])
+            for oldest in keys[:-128]:
+                del _CACHE[oldest]
+    return rows
 
 
 def build_stock_advice(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1024,13 +1062,12 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
 
 def _monitor_loop() -> None:
     while True:
+        if _MONITOR_ENABLED:
+            try:
+                scan_monitor_once(force_pool=False)
+            except Exception:
+                pass
         time.sleep(_MONITOR_INTERVAL)
-        if not _MONITOR_ENABLED:
-            continue
-        try:
-            scan_monitor_once(force_pool=False)
-        except Exception:
-            pass
 
 
 class AppHandler(SimpleHTTPRequestHandler):
@@ -1045,6 +1082,7 @@ class AppHandler(SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -1113,7 +1151,13 @@ class AppHandler(SimpleHTTPRequestHandler):
             return
 
         if parsed.path == "/api/news":
-            limit = int((qs.get("limit") or ["40"])[0])
+            try:
+                limit = int((qs.get("limit") or ["40"])[0])
+                if limit <= 0:
+                    raise ValueError
+            except ValueError:
+                self._send_json({"error": "快讯数量应为正整数"}, 400)
+                return
             try:
                 self._send_json(get_news(min(limit, 60)))
             except Exception as e:
@@ -1122,18 +1166,10 @@ class AppHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/monitor/state":
             with _MONITOR_LOCK:
-                if not _MONITOR_POOL_ITEMS:
-                    pass
                 pool_copy = list(_MONITOR_POOL_ITEMS)
                 alerts_copy = list(_MONITOR_ALERTS)
                 last_scan = _MONITOR_LAST_SCAN
                 enabled = _MONITOR_ENABLED
-            if not pool_copy:
-                scan_monitor_once(force_pool=False)
-                with _MONITOR_LOCK:
-                    pool_copy = list(_MONITOR_POOL_ITEMS)
-                    alerts_copy = list(_MONITOR_ALERTS)
-                    last_scan = _MONITOR_LAST_SCAN
             self._send_json({
                 "enabled": enabled,
                 "interval": _MONITOR_INTERVAL,
@@ -1176,7 +1212,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 return
 
             try:
-                klines = strategy_backtest.fetch_kline(norm_code, days=days)
+                klines = get_cached_kline(norm_code, days=days)
             except Exception as e:
                 self._send_json({"error": f"获取K线失败: {e}"}, 502)
                 return
@@ -1197,9 +1233,14 @@ class AppHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/recommendations":
             date_str = (qs.get("date") or [datetime.now().strftime("%Y-%m-%d")])[0].strip()
+            try:
+                date_str = datetime.strptime(date_str, "%Y-%m-%d").date().isoformat()
+            except ValueError:
+                self._send_json({"error": "推荐日期应为有效的 YYYY-MM-DD"}, 400)
+                return
             force = (qs.get("force") or ["0"])[0].strip() in ("1", "true", "yes")
             try:
-                self._send_json(recommender.get_recommendations(date_str, force=force))
+                self._send_json(recommender.request_recommendations(date_str, force=force))
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
             return
@@ -1212,7 +1253,7 @@ class AppHandler(SimpleHTTPRequestHandler):
             max_eval = max(1, min(max_eval, 200))
             try:
                 stats = signal_tracker.evaluate_history(
-                    strategy_backtest.fetch_kline, max_eval=max_eval
+                    get_cached_kline, max_eval=max_eval
                 )
                 self._send_json(stats)
             except Exception as e:
@@ -1345,8 +1386,8 @@ class AppHandler(SimpleHTTPRequestHandler):
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     port = get_port()
-    threading.Thread(target=_monitor_loop, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)
+    threading.Thread(target=_monitor_loop, daemon=True).start()
     print(f"游资动向本地服务已启动: http://127.0.0.1:{port}/index.html")
     try:
         server.serve_forever()

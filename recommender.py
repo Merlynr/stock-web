@@ -10,11 +10,16 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import os
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from json import JSONDecodeError
+from pathlib import Path
 from typing import Any
 
 import seasonal_themes
@@ -56,6 +61,12 @@ REGIME_CONFIG: dict[str, tuple[float, int]] = {
 _LOCAL_CACHE_LOCK = threading.Lock()
 _LOCAL_CACHE: dict[str, tuple[float, Any]] = {}
 _RECS_REFRESH_LOCK = threading.Lock()
+_RECS_REQUEST_LOCK = threading.Lock()
+_RECS_SNAPSHOT_PATH = Path(__file__).with_name("recommendation_snapshot.json")
+_RECS_SNAPSHOT_LOADED = False
+_RECS_ACTIVE_DATE = None
+_RECS_RETRY_AT: dict[str, float] = {}
+logger = logging.getLogger(__name__)
 
 
 def _cache_get(key: str, ttl: float) -> Any | None:
@@ -638,6 +649,8 @@ def analyze_candidate_deep(
     force: bool = False,
 ) -> dict[str, Any]:
     """Fetch K-lines ONCE (with 300s cache) and run tech + 7-strategy backtest + LHB + sector."""
+    import backend
+
     code = candidate["code"]
     quote = candidate["quote"]
     price = float(quote.get("price") or 0)
@@ -647,7 +660,8 @@ def analyze_candidate_deep(
     if deep is None:
         klines: list[dict[str, Any]] = []
         try:
-            klines = strategy_backtest.fetch_kline(code, days=130, timeout=8.0)
+            fetch = strategy_backtest.fetch_kline if force else backend.get_cached_kline
+            klines = fetch(code, days=130, timeout=8.0)
         except Exception:
             klines = []
 
@@ -1029,6 +1043,72 @@ def get_recommendations(date_str: str | None = None, force: bool = False) -> dic
         return _cache_set(cache_key, _compute_recommendations(target_date, force))
 
 
+def request_recommendations(target_date: str, force: bool = False) -> dict[str, Any]:
+    """Return the latest result immediately and queue a refresh when due."""
+    global _RECS_SNAPSHOT_LOADED, _RECS_ACTIVE_DATE
+    key = f"recs:{target_date}"
+    with _RECS_REQUEST_LOCK:
+        if not _RECS_SNAPSHOT_LOADED:
+            _RECS_SNAPSHOT_LOADED = True
+            try:
+                saved = json.loads(_RECS_SNAPSHOT_PATH.read_text(encoding="utf-8"))
+                saved_key = f"recs:{saved['date']}"
+                with _LOCAL_CACHE_LOCK:
+                    _LOCAL_CACHE.setdefault(saved_key, (float(saved["generated_ts"]), saved))
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, KeyError, TypeError):
+                logger.warning("Unable to load recommendation snapshot", exc_info=True)
+
+        now = time.time()
+        with _LOCAL_CACHE_LOCK:
+            entry = _LOCAL_CACHE.get(key)
+        snapshot = entry[1] if entry else None
+        stale = entry is None or now - entry[0] >= RECS_CACHE_TTL
+        for date, deadline in list(_RECS_RETRY_AT.items()):
+            if deadline <= now:
+                del _RECS_RETRY_AT[date]
+        retry_at = _RECS_RETRY_AT.get(target_date)
+        if (stale or force) and _RECS_ACTIVE_DATE is None and retry_at is None:
+            _RECS_ACTIVE_DATE = target_date
+            threading.Thread(target=_refresh_recommendations, args=(target_date, force), daemon=True).start()
+
+        return {
+            **(snapshot or {"date": target_date, "list": [], "cache_ttl": RECS_CACHE_TTL}),
+            "pending": snapshot is None,
+            "stale": stale,
+            "refreshing": (stale or force) and _RECS_ACTIVE_DATE is not None,
+            "retry_after": max(1, int(retry_at - now + 1)) if retry_at else 0,
+        }
+
+
+def _refresh_recommendations(target_date: str, force: bool) -> None:
+    global _RECS_ACTIVE_DATE
+    try:
+        snapshot = get_recommendations(target_date, force=force)
+    except Exception:
+        logger.exception("Recommendation refresh failed for %s", target_date)
+        with _RECS_REQUEST_LOCK:
+            _RECS_RETRY_AT[target_date] = time.time() + 60
+    else:
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=_RECS_SNAPSHOT_PATH.parent, delete=False
+            ) as out:
+                temp_path = Path(out.name)
+                json.dump(snapshot, out, ensure_ascii=False)
+            os.replace(temp_path, _RECS_SNAPSHOT_PATH)
+        except OSError:
+            logger.warning("Unable to persist recommendation snapshot", exc_info=True)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+    finally:
+        with _RECS_REQUEST_LOCK:
+            _RECS_ACTIVE_DATE = None
+
+
 def _compute_recommendations(target_date: str, force: bool) -> dict[str, Any]:
     import backend
 
@@ -1061,6 +1141,8 @@ def _compute_recommendations(target_date: str, force: bool) -> dict[str, Any]:
 
     pool = backend.build_monitor_pool(force=force)
     quotes = backend.fetch_batch_quotes([p["code"] for p in pool])
+    if pool and not quotes:
+        raise RuntimeError("暂未取得候选股报价")
     candidates = select_top_candidates(pool, quotes, limit=MAX_CANDIDATES)
 
     deep_map: dict[str, dict[str, Any]] = {}

@@ -39,6 +39,7 @@ class TestRecommender(unittest.TestCase):
         recommender.clear_cache()
         mocks = ExitStack()
         self.addCleanup(mocks.close)
+        mocks.enter_context(patch.object(backend, "_CACHE", {}))
         self.record_signals = mocks.enter_context(patch.object(recommender.signal_tracker, "record_recommendations"))
         mocks.enter_context(patch.object(backend, "fetch_zt_pool", return_value=[]))
         mocks.enter_context(patch.object(recommender.stock_intel, "fetch_stock_intel", return_value={}))

@@ -2513,6 +2513,8 @@ var YYZ_TAG_LIST = [
             var sectorRequest = 0;
             var onlyImportant = false;
             var cachedNews = [];
+            var newsNote = "";
+            var newsRequest = 0;
 
             function fetchSectors(stype) {
                 curSecType = stype;
@@ -2580,8 +2582,12 @@ var YYZ_TAG_LIST = [
                 var body = document.getElementById("newsBody");
                 if (!body) return;
                 var items = onlyImportant ? cachedNews.filter(function(x) { return x.important; }) : cachedNews;
-                if (!items.length) { body.innerHTML = "<div class='empty-detail'>暂无匹配的实时快讯</div>"; return; }
-                var h = "";
+                var h = newsNote ? '<div role="status" style="color:#ffb74d;padding:4px 0;">' +
+                    escapeHtml(newsNote) + '</div>' : "";
+                if (!items.length) {
+                    body.innerHTML = h + "<div class='empty-detail'>暂无匹配的快讯</div>";
+                    return;
+                }
                 for (var i = 0; i < items.length; i++) {
                     var n = items[i];
                     var sCls = n.sentiment === '利好' ? 'bull' : (n.sentiment === '利空' ? 'bear' : '');
@@ -2599,6 +2605,7 @@ var YYZ_TAG_LIST = [
             }
 
             function fetchNews() {
+                var request = ++newsRequest;
                 rightNews.innerHTML = '<div class="sec-toolbar">' +
                     '<button class="sec-btn ' + (!onlyImportant ? 'active' : '') + '" id="btnNewsAll">全部快讯</button>' +
                     '<button class="sec-btn ' + (onlyImportant ? 'active' : '') + '" id="btnNewsImp">仅政策/重大</button>' +
@@ -2614,12 +2621,17 @@ var YYZ_TAG_LIST = [
                     dataType: "json",
                     timeout: 12000,
                     success: function(data) {
-                        if (token !== sourceToken) return;
-                        cachedNews = (data && data.list) ? data.list : [];
+                        if (token !== sourceToken || request !== newsRequest) return;
+                        data = data || {};
+                        cachedNews = data.list || [];
+                        var sources = {sina: "新浪", ths: "同花顺"};
+                        var failed = Object.keys(data.errors || {}).map(function(name) { return sources[name] || name; });
+                        newsNote = data.stale ? "快讯更新暂不可用，显示上次结果 " + (data.updated_at || "") :
+                            failed.length ? failed.join("、") + "快讯暂不可用。" : "";
                         renderNews();
                     },
                     error: function() {
-                        if (token !== sourceToken) return;
+                        if (token !== sourceToken || request !== newsRequest) return;
                         var body = document.getElementById("newsBody");
                         if (body) body.innerHTML = "<div class='empty-detail'>快讯加载失败（请确认已启动 python backend.py）</div>";
                     }
@@ -2697,7 +2709,10 @@ var YYZ_TAG_LIST = [
                         escapeHtml(snapshotNotes.join("　")) + '</div>'
                     : "";
                 if (!list.length) {
-                    body.innerHTML = snapshotHtml + "<div class='empty-detail'>当前筛选条件下暂无监控标的</div>";
+                    var emptyMessage = !latestState.last_scan && latestState.enabled
+                        ? "后台正在准备首次扫描…"
+                        : "当前筛选条件下暂无监控标的";
+                    body.innerHTML = snapshotHtml + "<div class='empty-detail'>" + emptyMessage + "</div>";
                     return;
                 }
                 var h = snapshotHtml + '<div style="font-size:11px;color:#888;margin:2px 0 6px 0;">共 ' + list.length + ' 只 | 上次扫描：' + escapeHtml(latestState.last_scan || '-') + '</div>';
@@ -3425,13 +3440,28 @@ var YYZ_TAG_LIST = [
                     type: "get",
                     url: PROXY_BASE + "/api/recommendations?date=" + encodeURIComponent(tt),
                     dataType: "json",
-                    timeout: 120000,
+                    timeout: 15000,
                     success: function(data) {
                         if (token !== sourceToken) return;
                         requestPending = false;
+                        var refreshMessage = data.retry_after
+                            ? "后台暂未取得最新推荐，约 " + data.retry_after + " 秒后再试。"
+                            : "正在后台生成最新推荐…";
+                        if (data.pending || data.refreshing || data.retry_after) {
+                            recommendationsTimer = setTimeout(fetchRecs, data.retry_after ? data.retry_after * 1000 : 5000);
+                            if (data.pending) {
+                                wrap.innerHTML = "<p role='status' style='color:#ffd740;padding:12px;'>" +
+                                    escapeHtml(refreshMessage) + "</p>";
+                                return;
+                            }
+                        }
                         if (!state.data || state.data.generated_ts !== data.generated_ts) {
                             state.data = data;
                             renderAll();
+                        }
+                        if (data.refreshing || data.retry_after) {
+                            showRefreshStatus(refreshMessage + " 当前显示上次结果。");
+                            return;
                         }
                         showRefreshStatus("");
                         refreshInterval = (Number(data.cache_ttl) || 1800) * 1000;
