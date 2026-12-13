@@ -579,6 +579,75 @@ def _norm_code(raw: str) -> str:
     return digits[-6:] if len(digits) >= 6 else ""
 
 
+def search_stocks(keyword: str, limit: int = 15) -> list[dict[str, str]]:
+    """通过腾讯 smartbox + 东财联想 + 本地持仓/自选/监控池检索 A 股股票。"""
+    kw = str(keyword or "").strip()
+    if not kw:
+        return []
+    cache_key = f"stock_search:{kw.lower()}"
+    cached = cache_get(cache_key, 600.0)
+    if cached is not None:
+        return list(cached)[:limit]
+
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(code: str, name: str) -> None:
+        c = _norm_code(code)
+        n = str(name or "").strip()
+        if not c or not n or c in seen:
+            return
+        if not c.startswith(("0", "3", "6", "4", "8", "9")):
+            return
+        seen.add(c)
+        results.append({"code": c, "name": n})
+
+    # 1. 腾讯 smartbox（支持中文、拼音首字母、代码前缀）
+    try:
+        u = "https://smartbox.gtimg.cn/s3/?v=2&q=" + urllib.parse.quote(kw) + "&t=all"
+        raw = http_get_text(u, "utf-8", timeout=4.0)
+        m = re.search(r'v_hint="([^"]*)"', raw)
+        if m:
+            hint = json.loads('"' + m.group(1).replace('"', '\\"') + '"')
+            for seg in hint.split("^"):
+                parts = seg.split("~")
+                if len(parts) >= 5 and parts[0] in ("sh", "sz", "bj") and "GP" in parts[4]:
+                    _add(parts[1], parts[2])
+    except Exception:
+        pass
+
+    # 2. 东财联想接口兜底
+    if len(results) < limit:
+        try:
+            u = (
+                "https://searchapi.eastmoney.com/api/suggest/get?input="
+                + urllib.parse.quote(kw)
+                + "&type=14&token=D43BF722C8E33BDC906FB84D85E326E8&count=12"
+            )
+            data = json.loads(http_get_text(u, "utf-8", timeout=4.0))
+            for it in ((data.get("QuotationCodeTable") or {}).get("Data") or []):
+                cls = str(it.get("Classify") or "")
+                if cls and cls not in ("AStock", "BJStock"):
+                    continue
+                _add(str(it.get("Code") or ""), str(it.get("Name") or ""))
+        except Exception:
+            pass
+
+    # 3. 本地自选 / 持仓 / 监控池兜底
+    kw_low = kw.lower()
+    for pool_list in (load_watchlist(), positions_manager.load_positions(), _MONITOR_POOL_ITEMS):
+        for it in pool_list:
+            c = str(it.get("code") or "")
+            n = str(it.get("name") or "")
+            if kw_low in c.lower() or kw_low in n.lower():
+                _add(c, n)
+
+    out = results[:limit]
+    if out:
+        cache_set(cache_key, out)
+    return out
+
+
 def _to_tencent_symbol(code: str) -> str:
     c = _norm_code(code)
     if not c:
@@ -1365,6 +1434,11 @@ class AppHandler(SimpleHTTPRequestHandler):
                 "mode": "android-proxy",
                 "backend": "niucap-lite",
             })
+            return
+
+        if parsed.path == "/api/stock/search":
+            kw = (qs.get("q") or [""])[0].strip()
+            self._send_json({"list": search_stocks(kw)})
             return
 
         if parsed.path == "/proxy":

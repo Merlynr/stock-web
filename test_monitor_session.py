@@ -119,6 +119,14 @@ class TestMonitorSession(unittest.TestCase):
             self.assertEqual(cid, "987654321")
             self.assertIsNone(err)
 
+    def test_search_stocks_tencent_smartbox_parsing(self):
+        backend._CACHE.pop("stock_search:建设银行", None)
+        fake_hint = 'v_hint="sh~601939~\\u5efa\\u8bbe\\u94f6\\u884c~jsyh~GP-A^hk~00939~\\u5efa\\u8bbe\\u94f6\\u884c~jsyh~GP"'
+        with patch.object(backend, "http_get_text", return_value=fake_hint):
+            res = backend.search_stocks("建设银行")
+            self.assertEqual(res, [{"code": "601939", "name": "建设银行"}])
+        backend._CACHE.pop("stock_search:建设银行", None)
+
 
 if __name__ == "__main__":
     unittest.main()

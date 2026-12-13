@@ -4289,6 +4289,18 @@ var YYZ_TAG_LIST = [
                         : '') +
                     '</div>';
                 div.scrollTop = 0;
+                var advBtnEmpty = document.getElementById('btnAdvice');
+                if (advBtnEmpty) {
+                    advBtnEmpty.onclick = function() {
+                        requestStockAdvice({
+                            code: code,
+                            name: name || code,
+                            date: detailDate,
+                            netBuyIn: 0,
+                            seats: []
+                        });
+                    };
+                }
                 var btBtnEmpty = document.getElementById('btnBacktest');
                 if (btBtnEmpty) {
                     btBtnEmpty.onclick = function() {
@@ -4296,6 +4308,13 @@ var YYZ_TAG_LIST = [
                     };
                 }
                 initPanelHeights();
+                requestStockAdvice({
+                    code: code,
+                    name: name || code,
+                    date: detailDate,
+                    netBuyIn: 0,
+                    seats: []
+                });
                 return;
             }
 
@@ -5507,36 +5526,50 @@ var YYZ_TAG_LIST = [
             if (stockSuggestCache[cacheKey]) { callback(stockSuggestCache[cacheKey].slice()); return; }
 
             var seq = ++stockSuggestSeq;
-            var url = 'https://searchapi.eastmoney.com/api/suggest/get' +
-                '?input=' + encodeURIComponent(kw) +
-                '&type=14&token=D43BF722C8E33BDC906FB84D85E326E8&count=10';
-
-            jsonpEM(url, function(data, err) {
-                if (seq !== stockSuggestSeq) return;
-                var list = [];
-                if (!err && data) {
-                    var table = data.QuotationCodeTable || {};
-                    var arr = table.Data || [];
-                    for (var i = 0; i < arr.length; i++) {
-                        var it = arr[i] || {};
-                        var code = String(it.Code || '').trim();
-                        var name = String(it.Name || '').trim();
-                        if (!/^\d{6}$/.test(code) || !name) continue;
-                        var cls = String(it.Classify || '');
-                        if (cls && cls !== 'AStock' && cls !== 'BJStock') continue;
-                        if (!/^[036489]\d{5}$/.test(code)) continue;
-                        list.push({ code: code, name: name });
-                    }
+            $.ajax({
+                type: 'get',
+                url: PROXY_BASE + '/api/stock/search?q=' + encodeURIComponent(kw),
+                dataType: 'json',
+                timeout: 6000,
+                success: function(res) {
+                    if (seq !== stockSuggestSeq) return;
+                    var list = (res && res.list) ? res.list : [];
+                    if (list.length) stockSuggestCache[cacheKey] = list;
+                    callback(list.slice());
+                },
+                error: function() {
+                    if (seq !== stockSuggestSeq) return;
+                    var url = 'https://searchapi.eastmoney.com/api/suggest/get' +
+                        '?input=' + encodeURIComponent(kw) +
+                        '&type=14&token=D43BF722C8E33BDC906FB84D85E326E8&count=10';
+                    jsonpEM(url, function(data, err) {
+                        if (seq !== stockSuggestSeq) return;
+                        var list = [];
+                        if (!err && data) {
+                            var table = data.QuotationCodeTable || {};
+                            var arr = table.Data || [];
+                            for (var i = 0; i < arr.length; i++) {
+                                var it = arr[i] || {};
+                                var code = String(it.Code || '').trim();
+                                var name = String(it.Name || '').trim();
+                                if (!/^\d{6}$/.test(code) || !name) continue;
+                                var cls = String(it.Classify || '');
+                                if (cls && cls !== 'AStock' && cls !== 'BJStock') continue;
+                                if (!/^[036489]\d{5}$/.test(code)) continue;
+                                list.push({ code: code, name: name });
+                            }
+                        }
+                        if (list.length) stockSuggestCache[cacheKey] = list;
+                        callback(list.slice());
+                    }, 6000);
                 }
-                stockSuggestCache[cacheKey] = list;
-                callback(list.slice());
-            }, 6000);
+            });
         }
 
         function needsRemoteStockSearch(kw) {
             if (!kw) return false;
             if (/^\d{6}$/.test(kw)) return false;
-            return /[\u4e00-\u9fa5A-Za-z]/.test(kw);
+            return /[\u4e00-\u9fa5A-Za-z]/.test(kw) || /^\d{3,5}$/.test(kw);
         }
 
         function scoreSuggestStock(name, code, kw) {
