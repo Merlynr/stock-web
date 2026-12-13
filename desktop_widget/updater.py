@@ -17,7 +17,7 @@ from urllib import error, request
 
 from pet_data import NoRedirect
 
-VERSION = "2.1.1"
+VERSION = "2.1.2"
 PUBLIC = "79e5c6528127e6c17e42e67b10a9bdec44d42c212ab38027e316c89f8f8570ec"
 LIMIT = 80 * 1024 * 1024
 EXE = "Xiaoman.exe"

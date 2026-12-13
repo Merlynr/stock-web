@@ -32,7 +32,7 @@ LABELS = {
 }
 APPS = {
     "code": "code code-insiders devenv idea64 pycharm64 clion64 goland64 webstorm64 rider64 sublime_text eclipse vim nvim",
-    "pair": "codex cursor antigravity windsurf claude",
+    "pair": "chatgpt codex cursor antigravity windsurf claude",
     "terminal": "windowsterminal powershell pwsh cmd conhost wezterm-gui alacritty",
     "server": "xshell mobaxterm oxideterm putty winscp securecrt termius",
     "book": "acrord32 acrobat sumatrapdf winword wps zotero obsidian notion",

@@ -35,6 +35,15 @@ class SenseTests(unittest.TestCase):
         self.assertEqual(cp.classify("code.exe", idle=301), "nap")
         self.assertEqual(cp.classify("unknown.exe", "GitHub"), "")
 
+    def test_chatgpt_desktop_without_title(self):
+        now = datetime(2026, 12, 13, 15)
+        routine = cp.Routine({})
+        for name in ("ChatGPT.exe", "chatgpt.EXE"):
+            routine.observe(cp.classify(name, rules={}), now, False)
+        self.assertEqual(routine.pose(now, False), "pair")
+        self.assertEqual(cp.classify("ChatGPT.exe", idle=301), "nap")
+        self.assertEqual(cp.classify("chrome.exe", rules={}), "")
+
     def test_legacy_rules_and_deletion(self):
         migrated = cp.website_rules({"GitHub": "code", "私有论坛": "forum"})
         self.assertEqual(cp.classify("chrome.exe", "GitHub Copilot", rules=migrated), "code")
