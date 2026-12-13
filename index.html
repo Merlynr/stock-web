@@ -2949,6 +2949,7 @@ var YYZ_TAG_LIST = [
             var latestState = null;
             var leftMode = "pool"; // "pool" | "positions"
             var positionsList = [];
+            var positionsReviews = [];
 
             leftPool.innerHTML =
                 '<div class="sec-toolbar" style="flex-wrap:wrap;">' +
@@ -3010,6 +3011,7 @@ var YYZ_TAG_LIST = [
                     '</div>' +
                     '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
                         '<label style="font-size:11px;color:#b0bec5;display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="cfgTgInsecureSsl" />跳过 Telegram SSL 证书校验</label>' +
+                        '<label style="font-size:11px;color:#b0bec5;display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="cfgTgFocusOnly" />仅推送持仓/自选/准入(过滤热榜杂项)</label>' +
                         '<button class="sec-btn" id="btnDiscoverTgChat">自动获取 Chat ID</button>' +
                         '<button class="sec-btn active" id="btnSaveNotify">保存配置</button>' +
                         '<button class="sec-btn" id="btnTestNotify">发送测试通知</button>' +
@@ -3021,27 +3023,47 @@ var YYZ_TAG_LIST = [
             function renderPositions() {
                 var body = document.getElementById("monPoolBody");
                 if (!body) return;
+                var h = '';
                 if (!positionsList.length) {
-                    body.innerHTML = "<div class='empty-detail'>暂无实盘持仓记录，请在上方表单录入买入价与日期，或在「决策集」一键录入</div>";
-                    return;
+                    h += "<div class='empty-detail' style='padding:14px 8px;'>暂无实盘持仓记录，请在上方表单录入买入价与日期，或在「决策集 / 股票详情」一键录入</div>";
+                } else {
+                    h += '<table style="width:100%;font-size:12px;"><thead><tr>' +
+                        '<th>股票</th><th>买入价/日期</th><th>现价/浮盈%</th><th>已持/止盈止损</th><th>移动/时间</th><th>操作</th>' +
+                        '</tr></thead><tbody>';
+                    for (var i = 0; i < positionsList.length; i++) {
+                        var p = positionsList[i];
+                        var pc = (p.pnl_pct || 0) >= 0 ? '#ff5252' : '#00e676';
+                        h += '<tr>' +
+                            '<td><a href="javascript:void(0)" style="color:#82b1ff;" onclick="jumpToStockPage(\'' + escapeHtml(p.code) + '\')">' + escapeHtml(p.name) + '</a><br><span style="color:#888;font-size:11px;">' + escapeHtml(p.code) + ' (' + p.shares + '股)</span></td>' +
+                            '<td>' + p.buy_price + '<br><span style="color:#888;font-size:11px;">' + escapeHtml(p.buy_date) + '</span></td>' +
+                            '<td>' + (p.current_price || '-') + '<br><span style="color:' + pc + ';font-weight:bold;">' + (p.pnl_pct >= 0 ? '+' : '') + (p.pnl_pct || 0) + '%</span></td>' +
+                            '<td style="font-size:11px;">持 ' + (p.held_days || 0) + '天<br><span style="color:#ff5252;">盈1:' + p.tp1 + ' 盈2:' + p.tp2 + '</span> <span style="color:#00e676;">损:' + p.stop_loss + '</span></td>' +
+                            '<td style="font-size:11px;">回撤 ' + p.trailing_pct + '%<br>' + p.time_stop_days + '日止损</td>' +
+                            '<td><a href="javascript:void(0)" style="color:#ffd740;font-size:11px;margin-right:6px;" class="pos-edit" data-idx="' + i + '">修改</a>' +
+                            '<a href="javascript:void(0)" style="color:#ff8a80;font-size:11px;" class="pos-del" data-code="' + escapeHtml(p.code) + '" data-name="' + escapeHtml(p.name) + '" data-price="' + (p.current_price || '') + '">平仓</a></td>' +
+                        '</tr>';
+                    }
+                    h += '</tbody></table>';
                 }
-                var h = '<table style="width:100%;font-size:12px;"><thead><tr>' +
-                    '<th>股票</th><th>买入价/日期</th><th>现价/浮盈%</th><th>已持/止盈止损</th><th>移动/时间</th><th>操作</th>' +
-                    '</tr></thead><tbody>';
-                for (var i = 0; i < positionsList.length; i++) {
-                    var p = positionsList[i];
-                    var pc = (p.pnl_pct || 0) >= 0 ? '#ff5252' : '#00e676';
-                    h += '<tr>' +
-                        '<td><a href="javascript:void(0)" style="color:#82b1ff;" onclick="jumpToStockPage(\'' + escapeHtml(p.code) + '\')">' + escapeHtml(p.name) + '</a><br><span style="color:#888;font-size:11px;">' + escapeHtml(p.code) + ' (' + p.shares + '股)</span></td>' +
-                        '<td>' + p.buy_price + '<br><span style="color:#888;font-size:11px;">' + escapeHtml(p.buy_date) + '</span></td>' +
-                        '<td>' + (p.current_price || '-') + '<br><span style="color:' + pc + ';font-weight:bold;">' + (p.pnl_pct >= 0 ? '+' : '') + (p.pnl_pct || 0) + '%</span></td>' +
-                        '<td style="font-size:11px;">持 ' + (p.held_days || 0) + '天<br><span style="color:#ff5252;">盈1:' + p.tp1 + ' 盈2:' + p.tp2 + '</span> <span style="color:#00e676;">损:' + p.stop_loss + '</span></td>' +
-                        '<td style="font-size:11px;">回撤 ' + p.trailing_pct + '%<br>' + p.time_stop_days + '日止损</td>' +
-                        '<td><a href="javascript:void(0)" style="color:#ffd740;font-size:11px;margin-right:6px;" class="pos-edit" data-idx="' + i + '">修改</a>' +
-                        '<a href="javascript:void(0)" style="color:#ff8a80;font-size:11px;" class="pos-del" data-code="' + escapeHtml(p.code) + '" data-name="' + escapeHtml(p.name) + '">平仓</a></td>' +
-                    '</tr>';
+                if (positionsReviews.length) {
+                    h += '<div style="margin-top:12px;padding-top:8px;border-top:1px dashed #263238;">' +
+                        '<div style="color:#ffd740;font-size:12px;font-weight:bold;margin-bottom:4px;">近期卖出复盘（共 ' + positionsReviews.length + ' 笔）</div>' +
+                        '<table style="width:100%;font-size:11px;"><thead><tr><th>股票</th><th>买→卖价</th><th>盈亏%</th><th>持有</th><th>卖出原因/复盘</th><th>平仓时间</th></tr></thead><tbody>';
+                    for (var ri = 0; ri < positionsReviews.length; ri++) {
+                        var rv = positionsReviews[ri];
+                        var rvc = (rv.pnl_pct || 0) >= 0 ? '#ff5252' : '#00e676';
+                        var pnlTxt = rv.pnl_pct == null ? '-' : ((rv.pnl_pct >= 0 ? '+' : '') + rv.pnl_pct + '%');
+                        h += '<tr>' +
+                            '<td>' + escapeHtml(rv.name) + '<br><span style="color:#888;">' + escapeHtml(rv.code) + '</span></td>' +
+                            '<td>' + (rv.buy_price || '-') + ' → ' + (rv.sell_price || '-') + '</td>' +
+                            '<td style="color:' + rvc + ';">' + pnlTxt + '</td>' +
+                            '<td>' + (rv.held_days || 0) + '天</td>' +
+                            '<td style="color:#b0bec5;max-width:160px;white-space:normal;word-break:break-word;">' + escapeHtml(rv.reason || '-') + '</td>' +
+                            '<td style="color:#888;">' + escapeHtml(rv.closed_at || '-') + '</td>' +
+                        '</tr>';
+                    }
+                    h += '</tbody></table></div>';
                 }
-                h += '</tbody></table>';
                 body.innerHTML = h;
 
                 function fillPositionForm(item) {
@@ -3070,15 +3092,20 @@ var YYZ_TAG_LIST = [
                     dels[di].onclick = function() {
                         var code = this.getAttribute('data-code');
                         var name = this.getAttribute('data-name') || code;
-                        if (!window.confirm('确认平仓 ' + name + ' (' + code + ') 吗？平仓后将移除止盈止损监控。')) return;
+                        var curPx = parseFloat(this.getAttribute('data-price'));
+                        var reason = window.prompt('确认平仓 ' + name + ' (' + code + ')？可输入卖出原因/复盘备注（点取消不平仓）：', '按计划止盈/止损');
+                        if (reason === null) return;
+                        var payload = { code: code, reason: reason.trim() };
+                        if (curPx > 0) payload.sell_price = curPx;
                         $.ajax({
                             type: "post", url: PROXY_BASE + "/api/positions/remove",
                             contentType: "application/json; charset=utf-8",
-                            data: JSON.stringify({ code: code }), dataType: "json",
-                            success: function() {
+                            data: JSON.stringify(payload), dataType: "json",
+                            success: function(res) {
+                                if (res && res.reviews) positionsReviews = res.reviews;
                                 fetchPositions();
                                 fetchState();
-                                showToast("已平仓 " + name + "，监控池已同步更新");
+                                showToast("已平仓 " + name + "，复盘已记录");
                             },
                             error: function() { showToast("平仓失败，请重试"); }
                         });
@@ -3092,6 +3119,7 @@ var YYZ_TAG_LIST = [
                     success: function(res) {
                         if (token !== sourceToken) return;
                         positionsList = (res && res.list) ? res.list : [];
+                        positionsReviews = (res && res.reviews) ? res.reviews : [];
                         if (leftMode === "positions") renderPositions();
                     }
                 });
@@ -3277,6 +3305,7 @@ var YYZ_TAG_LIST = [
                 document.getElementById("cfgTgToken").value = n.tg_bot_token || "";
                 document.getElementById("cfgTgChat").value = n.tg_chat_id || "";
                 document.getElementById("cfgTgInsecureSsl").checked = !!n.tg_insecure_ssl;
+                document.getElementById("cfgTgFocusOnly").checked = n.tg_focus_only !== false;
             }
 
             function fetchState() {
@@ -3328,6 +3357,7 @@ var YYZ_TAG_LIST = [
                     success: function(res) {
                         if (token !== sourceToken) return;
                         positionsList = (res && res.list) ? res.list : [];
+                        positionsReviews = (res && res.reviews) ? res.reviews : [];
                         if (leftMode === "positions") renderPositions();
                         if (typeof afterLoad === "function") afterLoad();
                     },
@@ -3458,7 +3488,8 @@ var YYZ_TAG_LIST = [
                     email_to: document.getElementById("cfgEmailTo").value,
                     tg_bot_token: document.getElementById("cfgTgToken").value,
                     tg_chat_id: document.getElementById("cfgTgChat").value,
-                    tg_insecure_ssl: !!document.getElementById("cfgTgInsecureSsl").checked
+                    tg_insecure_ssl: !!document.getElementById("cfgTgInsecureSsl").checked,
+                    tg_focus_only: !!document.getElementById("cfgTgFocusOnly").checked
                 };
                 $.ajax({
                     type: "post", url: PROXY_BASE + "/api/notify/config",

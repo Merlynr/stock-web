@@ -101,6 +101,15 @@ class TestPositionsManager(unittest.TestCase):
         _, a4 = pm.evaluate_positions({"000812": {"price": 10.42, "high": 10.42, "pct": 4.2}}, cd, today_str="2026-12-11", path=self.path, change_state=st)
         self.assertEqual([a["kind"] for a in a4], ["pos_new_high"])
 
+        # 平仓写入卖出复盘记录
+        review_path = os.path.join(self.tmp.name, "trade_reviews.json")
+        pm.remove_position("000812", path=self.path, sell_price=10.42, reason="突破兑现", review_path=review_path)
+        reviews = pm.load_trade_reviews(path=review_path)
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0]["code"], "000812")
+        self.assertEqual(reviews[0]["reason"], "突破兑现")
+        self.assertEqual(reviews[0]["pnl_pct"], 4.2)
+
 
 if __name__ == "__main__":
     unittest.main()

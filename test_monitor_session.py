@@ -119,6 +119,20 @@ class TestMonitorSession(unittest.TestCase):
             self.assertEqual(cid, "987654321")
             self.assertIsNone(err)
 
+    def test_tg_alert_formatting_and_focus_filter(self):
+        title, body = backend.format_alert_notification(
+            {"code": "000812", "name": "陕西金叶", "signal": "持仓达到止盈1", "direction": "持仓止盈", "price": 4.32, "pct": 6.14, "vol_ratio": 2.0, "turnover": 10.0, "sources": ["我的持仓"], "kind": "pos_tp1", "detail": "达到止盈1", "time": "10:00:00"},
+            pos_info={"buy_price": 4.07, "tp1": 4.31, "stop_loss": 3.91},
+        )
+        self.assertTrue(title.startswith("💰 [持仓止盈]"))
+        self.assertIn("参考位：成本 4.07 | 止盈1 4.31 | 硬止损 3.91", body)
+
+        hot_alert = {"code": "600126", "kind": "ignite", "sources": ["股吧热榜"]}
+        admitted_alert = {"code": "600126", "kind": "dataset_admitted", "sources": ["决策集·准入关注"]}
+        self.assertFalse(backend.should_send_tg_alert(hot_alert, {"tg_focus_only": True}))
+        self.assertTrue(backend.should_send_tg_alert(hot_alert, {"tg_focus_only": False}))
+        self.assertTrue(backend.should_send_tg_alert(admitted_alert, {"tg_focus_only": True}))
+
     def test_search_stocks_tencent_smartbox_parsing(self):
         backend._CACHE.pop("stock_search:建设银行", None)
         fake_hint = 'v_hint="sh~601939~\\u5efa\\u8bbe\\u94f6\\u884c~jsyh~GP-A^hk~00939~\\u5efa\\u8bbe\\u94f6\\u884c~jsyh~GP"'

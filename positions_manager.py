@@ -22,6 +22,7 @@ from typing import Any
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 POSITIONS_FILE = os.path.join(WEB_DIR, "positions.json")
+TRADE_REVIEWS_FILE = os.path.join(WEB_DIR, "trade_reviews.json")
 _LOCK = threading.RLock()
 
 
@@ -159,12 +160,65 @@ def upsert_position(payload: dict[str, Any], path: str = POSITIONS_FILE) -> list
 _LAST_NOTIFIED_SNAPSHOT: dict[str, dict[str, float]] = {}
 
 
-def remove_position(code: str, path: str = POSITIONS_FILE) -> list[dict[str, Any]]:
+def load_trade_reviews(limit: int = 30, path: str = TRADE_REVIEWS_FILE) -> list[dict[str, Any]]:
+    with _LOCK:
+        if not os.path.isfile(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data[:limit] if isinstance(data, list) else []
+        except Exception:
+            return []
+
+
+def record_trade_review(
+    pos: dict[str, Any],
+    sell_price: float | None = None,
+    reason: str = "",
+    path: str = TRADE_REVIEWS_FILE,
+) -> list[dict[str, Any]]:
+    bp = _parse_float(pos.get("buy_price"), 0.0)
+    sp = _parse_float(sell_price, 0.0)
+    pnl_pct = round((sp / bp - 1.0) * 100.0, 2) if sp > 0 and bp > 0 else None
+    entry = {
+        "code": str(pos.get("code") or ""),
+        "name": str(pos.get("name") or pos.get("code") or ""),
+        "buy_price": bp,
+        "buy_date": str(pos.get("buy_date") or ""),
+        "sell_price": round(sp, 3) if sp > 0 else None,
+        "pnl_pct": pnl_pct,
+        "held_days": count_trading_days_held(str(pos.get("buy_date") or ""), date.today().isoformat()),
+        "reason": str(reason or "").strip() or "手动平仓",
+        "closed_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    with _LOCK:
+        reviews = load_trade_reviews(limit=100, path=path)
+        reviews.insert(0, entry)
+        del reviews[100:]
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(reviews, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return reviews
+
+
+def remove_position(
+    code: str,
+    path: str = POSITIONS_FILE,
+    sell_price: float | None = None,
+    reason: str = "",
+    review_path: str = TRADE_REVIEWS_FILE,
+) -> list[dict[str, Any]]:
     c = _norm_code(code)
     with _LOCK:
-        items = [it for it in load_positions(path) if it["code"] != c]
+        cur_items = load_positions(path)
+        removed = next((it for it in cur_items if it["code"] == c), None)
+        items = [it for it in cur_items if it["code"] != c]
         save_positions(items, path)
         _LAST_NOTIFIED_SNAPSHOT.pop(c, None)
+        if removed is not None:
+            record_trade_review(removed, sell_price=sell_price, reason=reason, path=review_path)
         return items
 
 

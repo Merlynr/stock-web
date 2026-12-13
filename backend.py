@@ -710,6 +710,7 @@ def load_notify_config() -> dict[str, Any]:
         "tg_bot_token": os.environ.get("TG_BOT_TOKEN", ""),
         "tg_chat_id": os.environ.get("TG_CHAT_ID", ""),
         "tg_insecure_ssl": os.environ.get("TG_INSECURE_SSL", "").lower() in ("1", "true", "yes"),
+        "tg_focus_only": os.environ.get("TG_FOCUS_ONLY", "1").lower() in ("1", "true", "yes"),
     }
     if os.path.isfile(NOTIFY_FILE):
         try:
@@ -736,6 +737,8 @@ def save_notify_config(data: dict[str, Any]) -> None:
                 cur[k] = ""
     if "tg_insecure_ssl" in data:
         cur["tg_insecure_ssl"] = bool(data["tg_insecure_ssl"])
+    if "tg_focus_only" in data:
+        cur["tg_focus_only"] = bool(data["tg_focus_only"])
     if "smtp_port" in data:
         try:
             cur["smtp_port"] = int(data["smtp_port"] or 465)
@@ -756,6 +759,7 @@ def masked_notify_config() -> dict[str, Any]:
         "tg_bot_token": "******" if cfg.get("tg_bot_token") else "",
         "tg_chat_id": cfg.get("tg_chat_id", ""),
         "tg_insecure_ssl": bool(cfg.get("tg_insecure_ssl", False)),
+        "tg_focus_only": bool(cfg.get("tg_focus_only", True)),
         "email_ready": bool(cfg.get("smtp_host") and cfg.get("smtp_user") and cfg.get("smtp_pass") and cfg.get("email_to")),
         "tg_ready": bool(cfg.get("tg_bot_token") and cfg.get("tg_chat_id")),
     }
@@ -832,20 +836,61 @@ def _send_tg_sync(cfg: dict[str, Any], text: str) -> str | None:
         return str(e)
 
 
+def _alert_prefix(kind: str) -> str:
+    if kind in ("pos_sl", "pos_time"):
+        return "🚨 [持仓风控]"
+    if kind in ("pos_tp1", "pos_tp2", "pos_trailing"):
+        return "💰 [持仓止盈]"
+    if kind in ("pos_change", "pos_new_high"):
+        return "📈 [持仓异动]"
+    if kind == "dataset_admitted":
+        return "🎯 [准入关注]"
+    if kind in ("price_buy", "price_tp", "price_sl"):
+        return "📌 [自选到价]"
+    return "⚡ [盘中异动]"
+
+
+def should_send_tg_alert(alert: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    """开启 tg_focus_only 时，仅推送持仓、自选到价与准入关注，过滤热榜杂项异动。"""
+    if not cfg.get("tg_focus_only", True):
+        return True
+    kind = str(alert.get("kind") or "")
+    sources = [str(s) for s in (alert.get("sources") or [])]
+    if kind.startswith(("pos_", "price_")) or kind == "dataset_admitted":
+        return True
+    return ("我的持仓" in sources) or ("自选" in sources)
+
+
+def format_alert_notification(alert: dict[str, Any], pos_info: dict[str, Any] | None = None) -> tuple[str, str]:
+    kind = str(alert.get("kind") or "")
+    prefix = _alert_prefix(kind)
+    title = f"{prefix} {alert.get('name', '')}({alert.get('code', '')}) {alert.get('signal', '')}".strip()
+    lines = [
+        f"标的：{alert.get('name', '')} ({alert.get('code', '')})",
+        f"信号：{alert.get('signal', '')}（{alert.get('direction', '')}）",
+        f"现价：{alert.get('price', '-')} | 涨幅：{float(alert.get('pct') or 0):+.2f}% | 量比：{float(alert.get('vol_ratio') or 0):.2f} | 换手：{float(alert.get('turnover') or 0):.2f}%",
+        f"来源：{', '.join(alert.get('sources') or [])}",
+        f"详情：{alert.get('detail', '')}",
+    ]
+    if kind.startswith("pos_"):
+        if pos_info is None:
+            code = str(alert.get("code") or "")
+            pos_info = next((p for p in positions_manager.load_positions() if p.get("code") == code), None)
+        if pos_info:
+            lines.append(
+                f"参考位：成本 {pos_info.get('buy_price', '-')} | 止盈1 {pos_info.get('tp1', '-')} | 硬止损 {pos_info.get('stop_loss', '-')}"
+            )
+        lines.append("建议：核对原买入逻辑是否仍成立，按计划执行。")
+    lines.append(f"时间：{alert.get('time', '')}")
+    return title, "\n".join(lines)
+
+
 def dispatch_alert_notifications(alert: dict[str, Any]) -> None:
     cfg = load_notify_config()
-    title = f"[游资异动] {alert['name']}({alert['code']}) {alert['signal']}"
-    body = (
-        f"标的：{alert['name']} ({alert['code']})\n"
-        f"信号：{alert['signal']}（{alert['direction']}）\n"
-        f"现价：{alert['price']} | 涨幅：{alert['pct']:+.2f}% | 量比：{alert['vol_ratio']:.2f} | 换手：{alert['turnover']:.2f}%\n"
-        f"来源：{', '.join(alert['sources'])}\n"
-        f"详情：{alert['detail']}\n"
-        f"时间：{alert['time']}"
-    )
+    title, body = format_alert_notification(alert)
     if cfg.get("smtp_host") and cfg.get("smtp_user") and cfg.get("smtp_pass") and cfg.get("email_to"):
         threading.Thread(target=_send_email_sync, args=(cfg, title, body), daemon=True).start()
-    if cfg.get("tg_bot_token") and cfg.get("tg_chat_id"):
+    if cfg.get("tg_bot_token") and cfg.get("tg_chat_id") and should_send_tg_alert(alert, cfg):
         threading.Thread(target=_send_tg_sync, args=(cfg, title + "\n" + body), daemon=True).start()
 
 
@@ -1535,7 +1580,11 @@ class AppHandler(SimpleHTTPRequestHandler):
             pos_list = positions_manager.load_positions()
             quotes = fetch_batch_quotes([p["code"] for p in pos_list]) if pos_list else {}
             enriched, _ = positions_manager.evaluate_positions(quotes, _ALERT_COOLDOWN)
-            self._send_json({"list": enriched})
+            self._send_json({"list": enriched, "reviews": positions_manager.load_trade_reviews(20)})
+            return
+
+        if parsed.path == "/api/positions/reviews":
+            self._send_json({"list": positions_manager.load_trade_reviews(50)})
             return
 
         if parsed.path == "/api/notify/config":
@@ -1797,9 +1846,11 @@ class AppHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/positions/remove":
             code = _norm_code(payload.get("code", ""))
-            items = positions_manager.remove_position(code)
+            sell_px = payload.get("sell_price")
+            reason = str(payload.get("reason") or "").strip()
+            items = positions_manager.remove_position(code, sell_price=sell_px, reason=reason)
             scan_monitor_once(force_pool=True)
-            self._send_json({"list": items})
+            self._send_json({"list": items, "reviews": positions_manager.load_trade_reviews(20)})
             return
 
         if parsed.path == "/api/notify/config":
@@ -1837,7 +1888,21 @@ class AppHandler(SimpleHTTPRequestHandler):
                     if chat_id:
                         save_notify_config({"tg_chat_id": chat_id})
                         cfg["tg_chat_id"] = chat_id
-                results["tg"] = _send_tg_sync(cfg, "[游资动向] Telegram 告警测试：通道连通正常。") or "ok"
+                sample_title, sample_body = format_alert_notification({
+                    "code": "000812",
+                    "name": "陕西金叶",
+                    "signal": "持仓达到止盈1",
+                    "direction": "持仓止盈",
+                    "price": 4.32,
+                    "pct": 6.14,
+                    "vol_ratio": 2.45,
+                    "turnover": 11.20,
+                    "sources": ["我的持仓"],
+                    "kind": "pos_tp1",
+                    "detail": "现价 4.32 达到止盈1 4.31（测试样例）",
+                    "time": datetime.now(_CST).strftime("%H:%M:%S"),
+                }, pos_info={"buy_price": 4.07, "tp1": 4.31, "stop_loss": 3.91})
+                results["tg"] = _send_tg_sync(cfg, sample_title + "\n" + sample_body) or "ok"
             self._send_json(results)
             return
 
