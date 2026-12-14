@@ -33,6 +33,9 @@ def fit(area, x, y, width, height):
     return max(left, min(x, right - width)), max(top, min(y, bottom - height))
 
 
+PLAYFUL = {"sip": "喝口水", "bubbles": "吹泡泡", "ball": "玩皮球", "garden": "照料小花"}
+
+
 class Activity:
     """Keep temporary gestures separate from market state and alert confirmation."""
 
@@ -43,6 +46,10 @@ class Activity:
         self.direction = -1
         self.step_at = now
         self.scan_until = 0
+        self.next_play = now + random.uniform(35, 70)
+        self.scene = ""
+        self.scene_start = 0
+        self.previous_scene = ""
 
     def play(self, name, now, seconds):
         self.action = name
@@ -51,12 +58,43 @@ class Activity:
         if name in ("walk", "run", "rest"):
             self.next_idle = self.until
 
+    def stop_play(self, now):
+        self.scene = ""
+        self.next_play = now + random.uniform(35, 70)
+
+    def playful_pose(self, now):
+        if not self.scene:
+            if now < self.next_play:
+                return ""
+            self.scene = random.choice([name for name in PLAYFUL if name != self.previous_scene])
+            self.previous_scene = self.scene
+            self.scene_start = now
+            # A stationary scene takes over any ordinary walk.
+            self.action = ""
+            self.until = now
+        elapsed = now - self.scene_start
+        if elapsed < 1.5:
+            return "look"
+        if elapsed < 8:
+            return self.scene
+        if elapsed < 10:
+            return "yawn" if self.scene == "sip" else "look"
+        self.stop_play(now)
+        self.next_idle = now + 8
+        return ""
+
     def cancel(self, now):
+        self.stop_play(now)
         self.action = ""
         self.next_idle = now + 10
         self.until = now
 
-    def choose(self, now, mode, *, roaming, snooze, busy, held, paused, companion="", preview=""):
+    def choose(self, now, mode, *, roaming, snooze, busy, held, paused, companion="", preview="", playful=False):
+        gesture = now < self.until and self.action in ("look", "heart", "flag", "coins", "paper")
+        eligible = playful and mode in ("idle", "nap") and not any(
+            (held, snooze, busy, paused, companion, preview, gesture, now < self.scan_until))
+        if not eligible:
+            self.stop_play(now)
         if held:
             return "lift"
         if mode == "bell":
@@ -65,10 +103,10 @@ class Activity:
             if self.action:
                 self.cancel(now)
             return "bell"
-        if preview:
-            return preview
         if snooze:
             return "nap"
+        if preview:
+            return preview
         if busy or now < self.scan_until:
             return "scan"
         if now < self.until:
@@ -80,6 +118,10 @@ class Activity:
             return companion
         if mode == "offline":
             return mode
+        if eligible:
+            pose = self.playful_pose(now)
+            if pose:
+                return pose
         if now < self.until:
             if mode in ("idle", "nap") and not paused:
                 return self.action

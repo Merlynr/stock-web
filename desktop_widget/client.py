@@ -414,6 +414,7 @@ class Client(Preferences, Pet):
 
     def tick(self):
         if self.hidden or self.full_hidden:
+            self.activity.stop_play(time.monotonic())
             self.root.after(500, self.tick)
             return
         if self.risk_until and time.monotonic() >= self.risk_until:
@@ -428,6 +429,7 @@ class Client(Preferences, Pet):
             now,
             base,
             roaming=self.cfg["roaming"],
+            playful=self.cfg["playful"],
             snooze=self.snooze,
             busy="scan" in self.busy,
             held=self.pressed and self.moved,

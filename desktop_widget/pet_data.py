@@ -49,6 +49,7 @@ DEFAULT = dict(
     hover_summary=False,
     pet_scale=2,
     roaming=False,
+    playful=True,
     tray=True,
     quiet=False,
     fullscreen=True,
@@ -187,7 +188,7 @@ class Store:
                 if not isinstance(self.cfg[k], list):
                     self.cfg[k] = []
             for k in ("tray", "quiet", "hide_full", "fullscreen", "updates", "auto_install", "server_updates", "preview_updates",
-                      "ordinary_alerts", "hover_summary", "entry_alerts", "infer_apps", "app_titles"):
+                      "playful", "ordinary_alerts", "hover_summary", "entry_alerts", "infer_apps", "app_titles"):
                 self.cfg[k] = self.cfg[k] is True
             if not isinstance(self.cfg["outfit"], str):
                 self.cfg["outfit"] = "自动"

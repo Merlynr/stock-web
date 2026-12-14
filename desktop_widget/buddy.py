@@ -11,6 +11,7 @@ from collections import Counter
 from datetime import datetime
 from tkinter import messagebox, ttk
 
+from activity import PLAYFUL
 from companion import DEFAULT_RULES, LABELS, SAMPLE_SECONDS, EventBridge, Routine, sample
 from feeds import SOURCES, financial_feed, merge_feeds, public_feed, safe_link
 from pet_data import HOME, data_path, fetch
@@ -339,7 +340,7 @@ class Buddy:
         text(f, "预览不会记录统计或发出推送。行情动作和休眠状态优先。")
         grid = tk.Frame(f, bg=PAPER)
         grid.pack(fill="x")
-        for i, (name, title) in enumerate(LABELS.items()):
+        for i, (name, title) in enumerate({**LABELS, **PLAYFUL}.items()):
             grid.columnconfigure(i % 4, weight=1)
             button(grid, title, lambda n=name: self.preview_pose(n)).grid(
                 row=i // 4, column=i % 4, padx=3, pady=4, sticky="ew"

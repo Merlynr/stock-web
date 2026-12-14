@@ -7,9 +7,13 @@ import tkinter as tk
 from PIL import Image, ImageDraw, ImageTk
 
 if __package__:
+    from .activity import PLAYFUL
+    from .pastimes import draw_pastime
     from .companion import LABELS
     from .props import draw_props
 else:
+    from activity import PLAYFUL
+    from pastimes import draw_pastime
     from companion import LABELS
     from props import draw_props
 
@@ -35,6 +39,7 @@ MODES = {
     "flag": ("举旗", "发现新的关注标的。"),
     "scan": ("望远镜", "正在扫描行情。"),
     **{name: (title, "小满 · " + title) for name, title in LABELS.items()},
+    **{name: (title, "小满正在" + title) for name, title in PLAYFUL.items()},
 }
 
 
@@ -359,7 +364,9 @@ def draw_pet(mode, t, scale=3, facing_left=False, outfit="原装"):
             box(WHITE, x, y - 2, 1, 4)
     if mode in LABELS:
         draw_props(im, mode, t)
-    if outfit == "机械键盘" and mode not in LABELS:
+    if mode in PLAYFUL:
+        draw_pastime(im, mode, t)
+    if outfit == "机械键盘" and mode not in LABELS and mode not in PLAYFUL:
         d.rounded_rectangle((16, 48, 49, 59), 2, "#283446", EDGE)
         for i in range(10):
             for j in range(3):

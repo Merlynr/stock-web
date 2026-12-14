@@ -3,7 +3,7 @@
 import importlib.util
 import unittest
 
-from desktop_widget.activity import Activity, fit
+from desktop_widget.activity import PLAYFUL, Activity, fit
 
 
 class ActivityTests(unittest.TestCase):
@@ -56,6 +56,36 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(y, 568)
         self.assertEqual(fit((0, 0, 1280, 720), x, y, 264, 192), (0, 528))
         self.assertEqual(fit(area, 1000, 1000, 264, 258), (-264, 502))
+
+    def test_playful_scene_has_cooldown_and_no_repeat(self):
+        self.a.next_play = 35
+        self.assertNotIn(self.pose(34, playful=True), PLAYFUL)
+        self.assertEqual(self.pose(35, playful=True), "look")
+        first = self.pose(37, playful=True)
+        self.assertIn(first, PLAYFUL)
+        self.assertIn(self.pose(44, playful=True), ("look", "yawn"))
+        self.pose(46, playful=True)
+        self.assertFalse(self.a.scene)
+        self.assertGreaterEqual(self.a.next_play, 81)
+        start = self.a.next_play
+        self.pose(start, playful=True)
+        self.assertNotEqual(self.pose(start + 2, playful=True), first)
+
+    def test_play_is_interrupted_and_does_not_resume_after_blocker(self):
+        for opts in ({"paused": True}, {"companion": "pair"}, {"snooze": True},
+                     {"busy": True}, {"held": True}, {"playful": False}):
+            self.a.next_play = 0
+            self.pose(10, playful=True)
+            self.assertIn(self.pose(12, playful=True), PLAYFUL)
+            flags = {"playful": True} | opts
+            self.assertNotIn(self.pose(13, **flags), PLAYFUL)
+            self.assertFalse(self.a.scene)
+            self.assertGreaterEqual(self.a.next_play, 48)
+        self.a.next_play = 0
+        self.pose(100, playful=True)
+        self.assertEqual(self.pose(102, "bell", playful=True), "bell")
+        self.assertFalse(self.a.scene)
+        self.assertEqual(self.pose(103, snooze=True, preview="ball"), "nap")
 
     @unittest.skipUnless(
         importlib.util.find_spec("PIL") and importlib.util.find_spec("tkinter"), "desktop build"

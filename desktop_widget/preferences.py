@@ -317,6 +317,7 @@ class Preferences:
         for k, title in (
             ("tray", "在系统托盘显示小满"),
             ("roaming", "允许自由活动"),
+            ("playful", "空闲时自主玩耍"),
             ("privacy", "隐藏金额和提醒正文"),
             ("hide_full", "全屏应用运行时隐藏桌宠"),
             ("hover_summary", "鼠标悬停时自动显示摘要"),
