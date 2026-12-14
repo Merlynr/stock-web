@@ -37,9 +37,11 @@ class TestPositionsManager(unittest.TestCase):
         )
         self.assertEqual(len(items2), 1)
         self.assertEqual(items2[0]["buy_price"], 11.8)
+        self.assertEqual(items2[0]["shares"], 500)
+        self.assertEqual(items2[0]["buy_date"], "2026-12-02")
         self.assertEqual(items2[0]["tp1"], 13.0)
 
-        left = pm.remove_position("002242", path=self.path)
+        left = pm.remove_position("002242", path=self.path, review_path=os.path.join(self.tmp.name, "trade_reviews.json"))
         self.assertEqual(left, [])
 
     def test_four_exit_alerts_and_cooldown(self):

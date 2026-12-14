@@ -17,10 +17,12 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from json import JSONDecodeError
 from pathlib import Path
 from typing import Any
+
+from market_quotes import is_current as _quote_is_current
 
 import seasonal_themes
 import signal_tracker
@@ -28,10 +30,11 @@ import stock_intel
 import strategy_backtest
 import tech_analyzer
 
-RECS_CACHE_TTL = 30 * 60
+RECS_CACHE_TTL = 180
 DEEP_CACHE_TTL = 300.0
 MAX_CANDIDATES = 25
 MAX_WORKERS = 10
+_CST = timezone(timedelta(hours=8))
 
 STRATEGY_LABELS: dict[str, str] = {
     "ma_cross": "均线金叉",
@@ -130,14 +133,12 @@ def select_top_candidates(
 
         priority = 0.0
         if "自选" in sources:
-            priority += 100.0
+            priority += 12.0
         priority += len(sources) * 20.0
         if "龙虎榜" in sources:
             priority += 8.0
-        if 0.0 < pct <= 9.5:
-            priority += min(pct, 8.0) * 1.5
-        elif pct > 9.5:
-            priority += 5.0
+        if 0.0 < pct <= 4.5:
+            priority += min(pct, 4.5)
         priority += min(max(vol_ratio, 0.0), 5.0) * 2.0
 
         merged = {
@@ -279,7 +280,7 @@ def _detect_intraday_signal(quote: dict[str, Any]) -> dict[str, Any]:
 
     if high_pct >= limit_pct and pct < high_pct - 0.5:
         return {"kind": "broken_limit", "label": "涨停炸板"}
-    if high_pct >= 4.0 and pullback_pct >= 2.8:
+    if (high_pct >= 4.0 and pullback_pct >= 2.8) or (high_pct >= 1.0 and pct <= -2.0 and pullback_pct >= 3.5):
         return {"kind": "pullback", "label": "冲高回落"}
     if pct >= 4.0 and vol_ratio >= 1.8 and pullback_pct <= 1.2:
         return {"kind": "ignite", "label": "放量拉升"}
@@ -288,26 +289,38 @@ def _detect_intraday_signal(quote: dict[str, Any]) -> dict[str, Any]:
     return {"kind": "none", "label": "平稳"}
 
 
-def _pick_best_strategy(
-    klines: list[dict[str, Any]],
-    phase: str,
-) -> dict[str, Any] | None:
+def entry_blocker(quote, zone, stop_loss, *, sector_pct=None):
+    """Shared price/confirmation gate for a pullback entry."""
+    price = float(quote.get("price") or 0)
+    if len(zone) != 2 or not 0 <= stop_loss < zone[0] <= zone[1]:
+        return "买入区间无效或与止损线冲突"
+    if not zone[0] <= price <= zone[1]:
+        return "等待进入参考买入区间"
+    low = float(quote.get("low") or 0)
+    pct = float(quote.get("pct") or 0)
+    if _detect_intraday_signal(quote)["kind"] in ("pullback", "broken_limit") or not -2.0 <= pct < 4.5:
+        return "盘中走势过弱或涨幅过高"
+    if sector_pct is not None and (sector_pct <= -2.0 or pct < sector_pct - 2.0):
+        return "行业走弱或个股显著跑输行业"
+    if low <= 0 or price < low * 1.006 or float(quote.get("prev_close") or 0) <= 0:
+        return "等待从盘中低位回升确认"
+    return ""
+
+
+def _pick_best_strategy(klines: list[dict[str, Any]], phase: str, code: str = "") -> dict[str, Any] | None:
     """Run all 7 T+1 strategies on a single K-line series and pick the best match."""
     if len(klines) < strategy_backtest.MIN_BARS:
         return None
 
     bars = strategy_backtest._normalize_klines(klines)
-    if len(bars) < strategy_backtest.MIN_BARS:
+    split = int(len(bars) * 0.75)
+    if split < strategy_backtest.MIN_BARS or len(bars) - split < 10:
         return None
 
     results: list[dict[str, Any]] = []
     for strat in strategy_backtest.STRATEGIES:
         try:
-            res = strategy_backtest.run_backtest(klines, strategy_name=strat, short_risk=True)
-            sigs = strategy_backtest._generate_signals(bars, strat)
-            recent_buy = any(s == "buy" for s in sigs[-3:]) if sigs else False
-            res["recent_buy_signal"] = recent_buy
-            res["label"] = STRATEGY_LABELS.get(strat, strat)
+            res = strategy_backtest.run_backtest(bars[:split], strategy_name=strat, short_risk=True, code=code)
             results.append(res)
         except Exception:
             continue
@@ -336,7 +349,12 @@ def _pick_best_strategy(
         return score
 
     best = max(pool, key=composite_rank)
-    return best
+    strat = best["strategy"]
+    validation = strategy_backtest.run_backtest(bars, strategy_name=strat, short_risk=True, code=code, evaluate_from=split)
+    signals = strategy_backtest._generate_signals(bars, strat)
+    return {**validation, "recent_buy_signal": "buy" in signals[-3:],
+            "label": STRATEGY_LABELS.get(strat, strat), "sample": "out_of_sample",
+            "training_end_date": best["end_date"]}
 
 
 POSITIVE_NEWS_WORDS: tuple[str, ...] = (
@@ -515,17 +533,23 @@ def build_trade_plan(
     high_risk: bool,
     sector_delta: float,
     lhb_delta: float,
-    early_acc: dict[str, Any],
     news_sent: dict[str, Any],
     tech: dict[str, Any],
-    akind: str,
+    *,
+    quote: dict[str, Any] | None = None,
+    sector_pct: float | None = None,
+    data_issue: str = "",
+    market_weak: bool = False,
 ) -> dict[str, Any]:
     """Build explicit buy/sell zones, stop-loss, take-profit, and exit triggers."""
     if price <= 0:
         return {
             "can_buy": False,
+            "risk_block": True,
+            "entry_eligible": False,
             "buy_status": "风险回避",
-            "buy_zone": [0.0, 0.0],
+            "entry_reason": "报价无效或停牌",
+            "buy_zone": [],
             "take_profit": 0.0,
             "stop_loss": 0.0,
             "sell_triggers": ["报价无效或停牌，暂不参与"],
@@ -576,6 +600,10 @@ def build_trade_plan(
     if stop_loss >= price:
         stop_loss = round(max(0.01, price - 0.01), 2)
 
+    # Prices below the stop cannot be entry candidates. A fully crossed range is invalid.
+    low_px = round(max(low_px, stop_loss + 0.01), 2)
+    buy_zone = [low_px, high_px] if stop_loss < low_px <= high_px else []
+
     # 3. Take profit: resistance & +5%~+10% target, tightened in weak market/sector
     weak_env = (phase in ("ebb", "ice", "climax")) or (sector_delta < 0)
     if weak_env:
@@ -600,21 +628,19 @@ def build_trade_plan(
 
     # 4. can_buy & buy_status
     neg_news_severe = float(news_sent.get("delta") or 0.0) <= -3.5
-    if high_risk or final_score < 45 or neg_news_severe:
-        can_buy = False
-        buy_status = "风险回避"
-    elif phase in ("ebb", "ice"):
-        can_buy = False
-        buy_status = "大盘防守·暂缓主动买"
-    elif final_score >= 60 and (phase == "repair" or akind == "accumulate" or early_acc.get("detected") or pct < 4.5):
-        can_buy = True
-        buy_status = "可分歧低吸"
-    elif final_score >= 60 and phase in ("ignite", "rally"):
-        can_buy = True
-        buy_status = "顺势关注"
+    risk_block = high_risk or final_score < 45 or neg_news_severe
+    eligible = not (risk_block or data_issue or market_weak) and phase in ("ignite", "rally", "repair") and final_score >= 68
+    if risk_block:
+        reason, buy_status = "个股风险或评分未达底线", "风险回避"
+    elif data_issue:
+        reason, buy_status = data_issue, "仅观察·行情待核验"
+    elif phase not in ("ignite", "rally", "repair") or market_weak:
+        reason, buy_status = "市场环境暂未达到开仓条件", "大盘防守·暂缓主动买"
+    elif final_score < 68:
+        reason, buy_status = "评分未达到开仓门槛", "观望等待确认"
     else:
-        can_buy = False
-        buy_status = "观望等待确认"
+        reason = entry_blocker(quote or {"price": price, "pct": pct}, buy_zone, stop_loss, sector_pct=sector_pct)
+        buy_status = "观望等待确认" if reason else "低吸条件满足"
 
     # 5. Sell triggers
     sell_triggers: list[str] = [
@@ -631,9 +657,12 @@ def build_trade_plan(
         sell_triggers.append("存在个股利空消息催化，优先逢高兑现回避风险")
 
     return {
-        "can_buy": can_buy,
+        "can_buy": not reason,
+        "risk_block": risk_block,
+        "entry_eligible": eligible,
+        "entry_reason": reason or "现价已进区间且从盘中低位回升",
         "buy_status": buy_status,
-        "buy_zone": [low_px, high_px],
+        "buy_zone": buy_zone,
         "take_profit": take_profit,
         "stop_loss": stop_loss,
         "sell_triggers": sell_triggers,
@@ -664,10 +693,13 @@ def analyze_candidate_deep(
             klines = fetch(code, days=130, timeout=8.0)
         except Exception:
             klines = []
+        now = datetime.now(_CST)
+        allow_final = date_str == now.date().isoformat() and now.strftime("%H%M") >= "1505"
+        klines = [bar for bar in klines if bar["date"] < date_str or (allow_final and bar["date"] == date_str)]
 
         if len(klines) >= 20:
             tech = tech_analyzer.analyze_klines(klines, current_price=price)
-            best_strat = _pick_best_strategy(klines, phase)
+            best_strat = _pick_best_strategy(klines, phase, code)
             data_insufficient = False
         else:
             tech = tech_analyzer.analyze_klines([], current_price=price)
@@ -734,6 +766,10 @@ def score_candidate(
     news_items: list[dict[str, Any]],
     month: int | None = None,
     dynamic_themes: list[str] | None = None,
+    *,
+    data_issue: str = "",
+    market_weak: bool = False,
+    sector_days: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Apply the 6-factor scoring model, regime multiplier, and anti-trap guardrails."""
     code = candidate["code"]
@@ -761,24 +797,29 @@ def score_candidate(
     sector_delta = 0.0
     sector_rank = None
     is_sector_lead = False
-    for idx, sec in enumerate(industry_sectors[:15] + concept_sectors[:15]):
+    sector_pct = None
+    for rank_in_list, sec in [*enumerate(industry_sectors, 1), *enumerate(concept_sectors, 1)]:
         sname = str(sec.get("name") or "")
-        rank_in_list = (idx % 15) + 1
-        if sec.get("lead_code") == code:
+        if rank_in_list <= 15 and sec.get("lead_code") == code:
             is_sector_lead = True
             if not sector_name:
                 sector_name = sname
         if sector_name and (sector_name == sname or sector_name in sname or sname in sector_name):
             if sector_rank is None or rank_in_list < sector_rank:
                 sector_rank = rank_in_list
-            if rank_in_list <= 5:
+                sector_pct = float(sec.get("pct") or 0)
+            if rank_in_list <= 5 and float(sec.get("pct") or 0) > 0:
                 sector_delta = max(sector_delta, 8.0)
-            elif rank_in_list <= 10:
+            elif rank_in_list <= 10 and float(sec.get("pct") or 0) > 0:
                 sector_delta = max(sector_delta, 4.0)
             elif float(sec.get("net_in_yi") or 0) < 0 and float(sec.get("pct") or 0) < 0:
                 sector_delta = min(sector_delta, -5.0)
     if is_sector_lead:
         sector_delta += 4.0
+    persistence = (sector_days or {}).get(sector_name, 0)
+    if sector_pct is not None:
+        sector_delta += _clamp((pct - sector_pct) * 0.75, -4.0, 4.0)
+        sector_delta += min(persistence, 3)
     sector_delta = _clamp(sector_delta, -8.0, 12.0)
 
     # Factor 3: LHB Net Flow & Seat Quality (-15 to +15)
@@ -956,6 +997,7 @@ def score_candidate(
         ("高位派发风险" in risk_tags)
         or ("退潮追高风险" in risk_tags)
         or (akind in ("pullback", "broken_limit"))
+        or bool(risk_notices)
     )
     trade_plan = build_trade_plan(
         price=price,
@@ -965,10 +1007,12 @@ def score_candidate(
         high_risk=high_risk,
         sector_delta=sector_delta,
         lhb_delta=lhb_delta,
-        early_acc=early_acc,
         news_sent=news_sent,
         tech=tech,
-        akind=akind,
+        quote=quote,
+        sector_pct=sector_pct,
+        data_issue=data_issue or ("日线数据不足" if data_insufficient else ""),
+        market_weak=market_weak,
     )
 
     return {
@@ -976,19 +1020,24 @@ def score_candidate(
         "name": name,
         "sources": sources,
         "score": final_score,
-        "action": action,
+        "action": trade_plan["buy_status"] if not trade_plan["can_buy"] else action,
         "quote": {
             "price": price,
             "pct": pct,
             "vol_ratio": vol_ratio,
             "turnover": turnover,
             "amount_yi": float(quote.get("amount_yi") or 0),
+            "quote_day": quote.get("quote_day"),
+            "quote_time": quote.get("quote_time"),
+            "quote_second": quote.get("quote_second"),
         },
         "anomaly": anomaly,
         "sector": {
             "name": sector_name or "未知板块",
             "rank": sector_rank,
             "is_lead": is_sector_lead,
+            "pct": sector_pct,
+            "positive_sessions": persistence,
         },
         "lhb": {
             "available": lhb_available,
@@ -1028,7 +1077,7 @@ def score_candidate(
 
 def get_recommendations(date_str: str | None = None, force: bool = False) -> dict[str, Any]:
     """Compute or return cached Today's Recommendations payload."""
-    target_date = (date_str or datetime.now().strftime("%Y-%m-%d")).strip()
+    target_date = (date_str or datetime.now(_CST).date().isoformat()).strip()
     cache_key = f"recs:{target_date}"
     if not force:
         cached = _cache_get(cache_key, RECS_CACHE_TTL)
@@ -1046,6 +1095,13 @@ def get_recommendations(date_str: str | None = None, force: bool = False) -> dic
 def request_recommendations(target_date: str, force: bool = False) -> dict[str, Any]:
     """Return the latest result immediately and queue a refresh when due."""
     global _RECS_SNAPSHOT_LOADED, _RECS_ACTIVE_DATE
+    if target_date != datetime.now(_CST).date().isoformat():
+        historical = _read_daily_snapshot(target_date)
+        if historical is not None:
+            return {**_observation_snapshot(historical, "历史快照，仅供复盘"),
+                    "historical": True, "status": "historical"}
+        return {"date": target_date, "list": [], "historical": True, "status": "unavailable",
+                "message": "该日期暂无当日留存的推荐快照"}
     key = f"recs:{target_date}"
     with _RECS_REQUEST_LOCK:
         if not _RECS_SNAPSHOT_LOADED:
@@ -1073,6 +1129,19 @@ def request_recommendations(target_date: str, force: bool = False) -> dict[str, 
             _RECS_ACTIVE_DATE = target_date
             threading.Thread(target=_refresh_recommendations, args=(target_date, force), daemon=True).start()
 
+        if snapshot and (stale or not snapshot.get("captured_live")):
+            snapshot = _observation_snapshot(snapshot, "等待本时段行情刷新")
+        elif snapshot:
+            import backend
+            view_time = datetime.now(_CST)
+            if not backend.is_trading_session(view_time):
+                snapshot = _observation_snapshot(snapshot, "非盘中，仅展示观察计划")
+            else:
+                snapshot = {**snapshot, "list": [
+                    item if _quote_is_current(item["quote"], view_time) else _observation_item(item, "个股行情过期")
+                    for item in snapshot.get("list", [])
+                ]}
+
         return {
             **(snapshot or {"date": target_date, "list": [], "cache_ttl": RECS_CACHE_TTL}),
             "pending": snapshot is None,
@@ -1080,6 +1149,72 @@ def request_recommendations(target_date: str, force: bool = False) -> dict[str, 
             "refreshing": (stale or force) and _RECS_ACTIVE_DATE is not None,
             "retry_after": max(1, int(retry_at - now + 1)) if retry_at else 0,
         }
+
+
+def cached_recommendations(day):
+    data = _cache_get(f"recs:{day}", RECS_CACHE_TTL) or {}
+    return data if data.get("captured_live") else {}
+
+
+def _observation_item(item, reason):
+    plan = item.get("trade_plan") or {}
+    if not plan.get("can_buy"):
+        return item
+    status = "仅观察"
+    return {**item, "action": status,
+            "trade_plan": {**plan, "can_buy": False, "buy_status": status, "entry_reason": reason}}
+
+
+def _observation_snapshot(snapshot, reason):
+    return {**snapshot, "entry_data_issue": snapshot.get("entry_data_issue") or reason,
+            "list": [_observation_item(item, reason) for item in snapshot.get("list", [])]}
+
+
+def _archive_dir() -> Path:
+    return _RECS_SNAPSHOT_PATH.parent / "recommendation_history"
+
+
+def _read_daily_snapshot(day):
+    try:
+        day = datetime.strptime(day, "%Y-%m-%d").date().isoformat()
+        snapshot = json.loads((_archive_dir() / f"{day}.json").read_text(encoding="utf-8"))
+        if snapshot["date"] == day and datetime.fromtimestamp(snapshot["generated_ts"], _CST).date().isoformat() == day:
+            return snapshot
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _sector_persistence(target_date):
+    counts = {}
+    present = 0
+    for file in sorted(_archive_dir().glob("????-??-??.json"), reverse=True):
+        if file.stem >= target_date:
+            continue
+        archive = _read_daily_snapshot(file.stem) or {}
+        changes = archive.get("sector_close_changes") or {}
+        if not changes:
+            continue
+        for name, pct in changes.items():
+            if pct > 0:
+                counts[name] = counts.get(name, 0) + 1
+        present += 1
+        if present >= 3:
+            break
+    return counts
+
+
+def _save_snapshot(path, snapshot):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
+            temp_path = Path(out.name)
+            json.dump(snapshot, out, ensure_ascii=False)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def _refresh_recommendations(target_date: str, force: bool) -> None:
@@ -1091,19 +1226,14 @@ def _refresh_recommendations(target_date: str, force: bool) -> None:
         with _RECS_REQUEST_LOCK:
             _RECS_RETRY_AT[target_date] = time.time() + 60
     else:
-        temp_path = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=_RECS_SNAPSHOT_PATH.parent, delete=False
-            ) as out:
-                temp_path = Path(out.name)
-                json.dump(snapshot, out, ensure_ascii=False)
-            os.replace(temp_path, _RECS_SNAPSHOT_PATH)
+            _save_snapshot(_RECS_SNAPSHOT_PATH, snapshot)
+            if snapshot.get("list") and snapshot.get("date") == datetime.fromtimestamp(snapshot["generated_ts"], _CST).date().isoformat():
+                _save_snapshot(_archive_dir() / f"{target_date}.json", snapshot)
+                for old in sorted(_archive_dir().glob("????-??-??.json"))[:-60]:
+                    old.unlink(missing_ok=True)
         except OSError:
             logger.warning("Unable to persist recommendation snapshot", exc_info=True)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
     finally:
         with _RECS_REQUEST_LOCK:
             _RECS_ACTIVE_DATE = None
@@ -1115,13 +1245,24 @@ def _compute_recommendations(target_date: str, force: bool) -> dict[str, Any]:
     market = backend.get_market_overview(target_date)
     emotion = market.get("emotion") or {}
     phase = str(emotion.get("phase") or "repair")
+    now = datetime.now(_CST)
+    today = now.date().isoformat()
+    indices = market.get("indices") or []
+    benchmark = next((index for index in indices if index.get("code") == "000001"), {})
+    market_data_ready = bool(emotion and benchmark.get("quote_day") == target_date)
+    during_session = target_date == today and backend.is_trading_session(now)
+    breadth = backend.get_market_breadth() if during_session and market_data_ready else {}
+    movers = (breadth.get("up", 0) + breadth.get("down", 0)) if not breadth.get("stale") else 0
+    market_weak = (movers > 0 and breadth["up"] / movers < 0.35) or (
+        bool(indices) and sum(index.get("pct", 0) <= -1 for index in indices) >= 2
+    )
 
     unavailable_sectors: list[str] = []
     stale_sectors: dict[str, str] = {}
     sector_lists: list[list[dict[str, Any]]] = []
     for sector_type in ("industry", "concept"):
         try:
-            snapshot = backend.get_sectors(sector_type, 15)
+            snapshot = backend.get_sectors(sector_type, backend.EM_SECTOR_LIMIT)
         except (OSError, JSONDecodeError):
             snapshot = {"status": "unavailable"}
         if snapshot.get("status") == "unavailable":
@@ -1130,6 +1271,15 @@ def _compute_recommendations(target_date: str, force: bool) -> dict[str, Any]:
             stale_sectors[sector_type] = snapshot["fetched_at"]
         sector_lists.append(snapshot.get("list") or [])
     ind_sec, con_sec = sector_lists
+    sector_days = _sector_persistence(target_date)
+    if unavailable_sectors or stale_sectors:
+        data_issue = "行业或概念行情尚未更新"
+    elif not market_data_ready:
+        data_issue = "指数或涨停池行情待核验"
+    elif not during_session:
+        data_issue = "非盘中，仅展示观察计划"
+    else:
+        data_issue = ""
     news_items = backend.get_news(40).get("list") or []
     macro_news, _ = split_macro_and_stock_news(news_items)
     zt_pool: list[dict[str, Any]] = []
@@ -1173,6 +1323,10 @@ def _compute_recommendations(target_date: str, force: bool) -> dict[str, Any]:
                         "lhb": {"available": False, "net_buy_in": 0.0, "seats": []},
                     }
 
+    captured = datetime.now(_CST)
+    live = during_session and captured.date().isoformat() == target_date and backend.is_trading_session(captured)
+    if not live and not data_issue:
+        data_issue = "交易时段已结束，仅展示观察计划"
     target_month = _parse_month_from_date(target_date)
     month_themes = seasonal_themes.match_seasonal_themes(
         target_month, "", "", dynamic_themes=dynamic_themes
@@ -1193,13 +1347,18 @@ def _compute_recommendations(target_date: str, force: bool) -> dict[str, Any]:
                 news_items=news_items,
                 month=target_month,
                 dynamic_themes=dynamic_themes,
+                data_issue=data_issue or (
+                    "个股行情过期" if not _quote_is_current(cand["quote"], captured) else ""
+                ),
+                market_weak=market_weak,
+                sector_days=sector_days,
             )
         )
 
     items.sort(key=lambda x: (x["score"], x["quote"]["pct"]), reverse=True)
-    if not unavailable_sectors and not stale_sectors:
+    if not data_issue:
         try:
-            signal_tracker.record_recommendations(target_date, items[:10])
+            signal_tracker.record_recommendations(target_date, items[:10], captured_at=captured.isoformat(timespec="seconds"))
         except Exception:
             pass
 
@@ -1216,8 +1375,9 @@ def _compute_recommendations(target_date: str, force: bool) -> dict[str, Any]:
 
     return {
         "date": target_date,
-        "updated_at": datetime.now().strftime("%H:%M:%S"),
-        "generated_ts": time.time(),
+        "updated_at": captured.strftime("%H:%M:%S"),
+        "generated_ts": captured.timestamp(),
+        "captured_live": live,
         "cache_ttl": int(RECS_CACHE_TTL),
         "market": {
             "phase": phase,
@@ -1226,11 +1386,17 @@ def _compute_recommendations(target_date: str, force: bool) -> dict[str, Any]:
             "advice": emotion.get("advice", ""),
             "confirmed_days": emotion.get("confirmed_days", 1),
             "indices": market.get("indices", []),
+            "breadth": breadth,
+            "weak": market_weak,
             "sh_sz_amount_yi": market.get("sh_sz_amount_yi", 0),
         },
         "top_sectors": top_sectors,
         "unavailable_sectors": unavailable_sectors,
         "stale_sectors": stale_sectors,
+        "entry_data_issue": data_issue,
+        "sector_close_changes": {
+            row["name"]: row["pct"] for row in ind_sec if row.get("name") and row.get("pct") is not None
+        } if not unavailable_sectors and not stale_sectors and benchmark.get("quote_time", "") >= "1500" else {},
         "month_themes": month_themes,
         "dynamic_themes": dynamic_themes,
         "macro_news": macro_news,

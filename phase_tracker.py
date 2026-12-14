@@ -284,10 +284,13 @@ def update_and_classify(
     """
     norm_date = _normalize_date(date_str)
     history = load_history(history_path)
-    history[norm_date] = _sanitize_record(norm_date, stats)
+    current = _sanitize_record(norm_date, stats)
+    history[norm_date] = current
     history = save_history(history, history_path)
 
-    ordered = list(history.values())
+    ordered = [record for day, record in history.items() if day <= norm_date]
+    if not ordered:
+        ordered = [current]
     ema_series = _compute_ema_series(ordered, alpha=_EMA_ALPHA)
 
     confirmed_phase = ""

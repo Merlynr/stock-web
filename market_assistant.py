@@ -131,13 +131,22 @@ def record_alerts(alerts, now):
     with journal() as con:
         init_feed(con)
         for a in alerts:
-            key = f"{a['code']}:{a['kind']}:{a['event_ts']}"
+            key = a.get("alert_id") or f"{a['code']}:{a['kind']}:{a['event_ts']}"
             if put(con, stamp(now), "alert", key, dict(kind=a["kind"], code=a["code"])):
                 con.execute(
                     "INSERT INTO alert_feed(day,data) VALUES (?,?)",
                     (stamp(now), json.dumps(a, ensure_ascii=False)),
                 )
         con.execute("DELETE FROM alert_feed WHERE day < ?", (stamp(now - timedelta(days=30)),))
+
+
+def recent_alerts(now):
+    with journal() as con:
+        init_feed(con)
+        return [json.loads(row[0]) for row in con.execute(
+            "SELECT data FROM alert_feed WHERE day>=? ORDER BY seq DESC LIMIT 80",
+            (stamp(now - timedelta(days=1)),),
+        )]
 
 
 def init_feed(con):
@@ -189,7 +198,7 @@ def warnings(positions, quotes, industries, sectors, now):
             code = p["code"]
             q = quotes.get(code, {})
             price = q.get("price", 0)
-            if price <= 0 or q.get("quote_day") != day:
+            if price <= 0 or q.get("quote_day") != day or p.get("quote_status", "live") != "live":
                 continue
 
             def emit(kind, signal, detail, key, hit=False):
@@ -206,11 +215,14 @@ def warnings(positions, quotes, industries, sectors, now):
                             direction="持仓预警",
                             sources=["我的持仓"],
                             time=now.strftime("%H:%M:%S"),
+                            adjusted_levels=p.get("adjusted_levels", {}),
                         )
                     )
 
             for field, label in (("stop_loss", "止损"), ("tp1", "止盈一"), ("tp2", "止盈二")):
-                target = p.get(field) or 0
+                if p.get("corporate_action_status", "ready") != "ready":
+                    break
+                target = (p.get("adjusted_levels") or p).get(field) or 0
                 if target <= 0:
                     continue
                 gap = (price - target if field == "stop_loss" else target - price) / target * 100
@@ -238,7 +250,7 @@ def dec(n):
     return Decimal(str(n))
 
 
-def performance(snapshot, previous, fills):
+def performance(snapshot, previous, fills, dividends=None):
     """Reconcile previous close + net fills against observed end quantities."""
     start = {c: p["shares"] for c, p in previous.items()}
     end = {c: p["shares"] for c, p in snapshot.items()}
@@ -257,7 +269,7 @@ def performance(snapshot, previous, fills):
         if f.get("fee") is None:
             notes.append("未填费用按零估算")
         fees += dec(f.get("fee") or 0)
-    opening = closing = Decimal(0)
+    opening = closing = cash_dividends = Decimal(0)
     for code in set(start) | set(end) | set(net):
         current = snapshot.get(code, {})
         count = end.get(code, 0) - net[code]
@@ -265,6 +277,8 @@ def performance(snapshot, previous, fills):
             return None, None, ["持仓数量与流水不符"]
         if count:
             initial = previous.get(code, {}).get("close")
+            if initial:
+                cash_dividends += count * dec((dividends or {}).get(code, 0))
             if not initial:
                 initial = current.get("prev_close")
                 notes.append("缺少上日快照，采用行情昨收估算")
@@ -275,7 +289,7 @@ def performance(snapshot, previous, fills):
             if not current.get("close"):
                 return None, None, ["缺少当日收盘报价"]
             closing += end[code] * dec(current["close"])
-    amount = closing + sold - opening - bought - fees
+    amount = closing + sold + cash_dividends - opening - bought - fees
     basis = opening + bought
     return (
         float(round(amount, 2)),
@@ -287,7 +301,11 @@ def performance(snapshot, previous, fills):
 def plans(positions, watch):
     lines = []
     for p in positions:
-        lines.append(f"{p['name']}  止损 {p['stop_loss']}  止盈 {p['tp1']} / {p['tp2']}")
+        lv = p.get("adjusted_levels") or p
+        if p.get("corporate_action_status", "ready") == "ready":
+            lines.append(f"{p['name']}  止损 {lv['stop_loss']}  止盈 {lv['tp1']} / {lv['tp2']}")
+        else:
+            lines.append(f"{p['name']} 公司行动数据待核验")
     for w in watch:
         targets = "  ".join(
             f"{label} {w[key]}"
@@ -303,7 +321,7 @@ def plans(positions, watch):
     return lines or ["暂无持仓和自选"]
 
 
-def publish(now, kind, prev_day, positions, watch, quotes, indices):
+def publish(now, kind, prev_day, positions, watch, quotes, indices, distributions=None):
     day = stamp(now)
     with journal() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -320,9 +338,16 @@ def publish(now, kind, prev_day, positions, watch, quotes, indices):
                 price = previous.get(p["code"], {}).get("close")
                 if not price:
                     lines.append(p["name"] + " 缺少上日快照")
-                elif p["stop_loss"] > 0 and price <= p["stop_loss"] * 1.01:
+                    continue
+                if p.get("corporate_action_status", "ready") != "ready":
+                    continue
+                lv = p.get("adjusted_levels") or p
+                prior = (distributions or {}).get(p["code"], ())
+                cash = sum(e["cash_per_share"] for e in prior if e["ex_date"] == day)
+                comparable = price - cash
+                if lv["stop_loss"] > 0 and comparable <= lv["stop_loss"] * 1.01:
                     lines.append(f"{p['name']} 昨收 {price}，已接近或低于止损线")
-                elif p["tp1"] > 0 and price >= p["tp1"] * 0.99:
+                elif lv["tp1"] > 0 and comparable >= lv["tp1"] * 0.99:
                     lines.append(f"{p['name']} 昨收 {price}，已接近或高于止盈一")
             lines.append("今日关注与计划")
         else:
@@ -337,7 +362,9 @@ def publish(now, kind, prev_day, positions, watch, quotes, indices):
                     prev_close=q.get("prev_close") if valid else None,
                 )
             fills = records(con, day, "trade")
-            amount, pct, notes = performance(snapshot, previous, fills)
+            ex_cash = {code: sum(e["cash_per_share"] for e in events if e["ex_date"] == day)
+                       for code, events in (distributions or {}).items()}
+            amount, pct, notes = performance(snapshot, previous, fills, ex_cash)
             bench = next(
                 (
                     q["pct"]

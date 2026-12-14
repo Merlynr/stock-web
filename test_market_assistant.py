@@ -31,6 +31,8 @@ class AssistantTests(unittest.TestCase):
             tp1=11,
             tp2=12,
         )
+        self.position_path = str(Path(tmp.name) / "positions.json")
+        self.p = backend.positions_manager.upsert_position(self.p, self.position_path, fill_date=self.day)[0]
         self.q = dict(price=11, prev_close=9, quote_day=self.day, quote_time="1501")
         self.index = [dict(self.q, code="000001", pct=1.5)]
 
@@ -129,6 +131,8 @@ class AssistantTests(unittest.TestCase):
         with (
             patch.object(backend, "is_cn_market_holiday", return_value=False),
             patch.object(backend.positions_manager, "load_positions", return_value=[self.p]),
+            patch.object(backend.positions_manager, "save_positions"),
+            patch.object(backend, "get_position_distributions", return_value={}),
             patch.object(backend, "load_watchlist", return_value=[]),
             patch.object(backend, "fetch_indices", return_value=self.index) as indices,
             patch.object(backend, "fetch_batch_quotes", return_value={"600001": self.q}),
@@ -155,6 +159,8 @@ class AssistantTests(unittest.TestCase):
         with (
             patch.object(backend, "is_cn_market_holiday", return_value=False),
             patch.object(backend.positions_manager, "load_positions", return_value=[self.p]),
+            patch.object(backend.positions_manager, "save_positions"),
+            patch.object(backend, "get_position_distributions", return_value={}),
             patch.object(backend, "load_watchlist", return_value=[]),
             patch.object(backend, "fetch_indices", return_value=self.index),
             patch.object(backend, "fetch_batch_quotes", return_value={}),
@@ -166,6 +172,6 @@ class AssistantTests(unittest.TestCase):
 
     def test_stamp(self):
         self.assertEqual(
-            backend._quote_stamp("20261214150000"), dict(quote_day=self.day, quote_time="1500")
+            backend._quote_stamp("20261214150038"), dict(quote_day=self.day, quote_time="1500", quote_second="38")
         )
         self.assertFalse(backend._quote_stamp(""))

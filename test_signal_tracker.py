@@ -102,9 +102,7 @@ class TestSignalTracker(unittest.TestCase):
         self.assertEqual(saved[-1]["date"], (start + timedelta(days=309)).strftime("%Y-%m-%d"))
 
     def test_evaluate_history_returns_and_tp_sl_hits(self) -> None:
-        # Signal A: hits take_profit on day 2, +5% on 1d, +10% on 3d, +12% on 5d
-        # Signal B: hits stop_loss on day 1, -6% on 1d, -8% on 3d, -4% on 5d
-        # Signal C: same-day / future signal with 0 forward bars -> pending
+        # Both signals fill at the next open. Their exit returns stay fixed afterward.
         signal_tracker.record_recommendations(
             "2026-11-10",
             [
@@ -115,6 +113,7 @@ class TestSignalTracker(unittest.TestCase):
                     "score": 80.0,
                     "action": "积极关注",
                     "buy_zone": [9.8, 10.0],
+                    "entry_confirmed": True,
                     "take_profit": 11.0,
                     "stop_loss": 9.4,
                 },
@@ -125,11 +124,13 @@ class TestSignalTracker(unittest.TestCase):
                     "score": 72.0,
                     "action": "偏多观察",
                     "buy_zone": [9.8, 10.0],
+                    "entry_confirmed": True,
                     "take_profit": 11.5,
                     "stop_loss": 9.5,
                 },
             ],
             self.history_path,
+            captured_at="2026-11-10T14:57:00+08:00",
         )
         signal_tracker.record_recommendations(
             "2026-11-27",
@@ -141,11 +142,13 @@ class TestSignalTracker(unittest.TestCase):
                     "score": 75.0,
                     "action": "积极关注",
                     "buy_zone": [11.0, 11.3],
+                    "entry_confirmed": True,
                     "take_profit": 12.2,
                     "stop_loss": 10.5,
                 }
             ],
             self.history_path,
+            captured_at="2026-11-27T14:57:00+08:00",
         )
 
         fetch_calls: list[str] = []
@@ -155,19 +158,22 @@ class TestSignalTracker(unittest.TestCase):
             if code == "000001":
                 return [
                     {"date": "2026-11-10", "open": 9.9, "close": 10.0, "high": 10.1, "low": 9.8},
-                    {"date": "2026-11-11", "open": 10.1, "close": 10.5, "high": 10.6, "low": 10.0},
+                    {"date": "2026-11-11", "open": 9.9, "close": 10.5, "high": 10.6, "low": 9.8},
                     {"date": "2026-11-12", "open": 10.5, "close": 10.9, "high": 11.1, "low": 10.4},
                     {"date": "2026-11-13", "open": 10.9, "close": 11.0, "high": 11.2, "low": 10.8},
                     {"date": "2026-11-16", "open": 11.0, "close": 11.1, "high": 11.3, "low": 10.9},
                     {"date": "2026-11-17", "open": 11.1, "close": 11.2, "high": 11.4, "low": 11.0},
+                    {"date": "2026-11-18", "open": 11.2, "close": 11.4, "high": 11.5, "low": 11.1},
                 ]
             if code == "000002":
                 return [
+                    {"date": "2026-11-10", "open": 9.9, "close": 10, "high": 10.1, "low": 9.8},
                     {"date": "2026-11-11", "open": 9.9, "close": 9.4, "high": 10.0, "low": 9.3},
                     {"date": "2026-11-12", "open": 9.4, "close": 9.3, "high": 9.5, "low": 9.1},
                     {"date": "2026-11-13", "open": 9.3, "close": 9.2, "high": 9.4, "low": 9.1},
                     {"date": "2026-11-16", "open": 9.2, "close": 9.5, "high": 9.6, "low": 9.2},
                     {"date": "2026-11-17", "open": 9.5, "close": 9.6, "high": 9.7, "low": 9.4},
+                    {"date": "2026-11-18", "open": 9.6, "close": 9.7, "high": 9.8, "low": 9.5},
                 ]
             return []
 
@@ -180,9 +186,9 @@ class TestSignalTracker(unittest.TestCase):
         self.assertEqual(stats["tp_hits"], 1)
         self.assertEqual(stats["sl_hits"], 1)
         self.assertAlmostEqual(stats["win_rate_3d"], 50.0)
-        self.assertAlmostEqual(stats["avg_ret_3d"], 1.0)  # (+10.0 + -8.0) / 2
+        self.assertAlmostEqual(stats["avg_ret_3d"], 2.83, places=2)
         self.assertAlmostEqual(stats["win_rate_5d"], 50.0)
-        self.assertAlmostEqual(stats["avg_ret_5d"], 4.0)  # (+12.0 + -4.0) / 2
+        self.assertEqual(stats["avg_ret_5d"], stats["avg_ret_3d"])
 
         # recent_records ordered most recent first
         self.assertEqual(len(stats["recent_records"]), 3)
@@ -202,8 +208,9 @@ class TestSignalTracker(unittest.TestCase):
 
         signal_tracker.record_recommendations(
             "2026-11-20",
-            [{"code": "300750", "name": "宁德时代", "price": 200.0, "score": 70.0}],
+            [{"code": "300750", "name": "宁德时代", "price": 200.0, "score": 70.0, "entry_confirmed": True}],
             self.history_path,
+            captured_at="2026-11-20T14:57:00+08:00",
         )
 
         def failing_kline(code: str) -> list[dict]:

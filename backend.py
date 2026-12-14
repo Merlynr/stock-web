@@ -18,6 +18,7 @@ import math
 import os
 import re
 import smtplib
+import sqlite3
 import ssl
 import sys
 import threading
@@ -31,6 +32,7 @@ from email.mime.text import MIMEText
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 if WEB_DIR not in sys.path:
@@ -38,8 +40,11 @@ if WEB_DIR not in sys.path:
 if __name__ == "__main__":
     sys.modules["backend"] = sys.modules[__name__]
 
+import corporate_actions
 import dataset_builder
 import market_assistant as assistant
+import market_quotes
+import notification_outbox
 import phase_tracker
 import positions_manager
 import recommender
@@ -129,7 +134,8 @@ def _quote_stamp(raw):
     digits = re.sub(r"\D", "", raw)
     if len(digits) < 12:
         return {}
-    return {"quote_day": f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}", "quote_time": digits[8:12]}
+    return {"quote_day": f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}", "quote_time": digits[8:12],
+            "quote_second": digits[12:14] if len(digits) >= 14 else "00"}
 
 
 def fetch_indices() -> list[dict[str, Any]]:
@@ -164,6 +170,56 @@ def fetch_zt_pool(date_str: str) -> list[dict[str, Any]]:
     )
     data = http_get_json(url, timeout=8.0)
     return (data.get("data") or {}).get("pool") or []
+
+
+def get_market_breadth() -> dict[str, Any]:
+    """Count signs in Sina's sorted A-share list without downloading every page."""
+    key = "market:breadth"
+    cached = cache_get(key, 300)
+    if cached is not None:
+        return cached
+    previous = cache_get(key, float("inf")) or {}
+    if cache_get(key + ":retry", 30):
+        return {**previous, "stale": True} if previous else {}
+    service = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center."
+    try:
+        count = int(http_get_json(service + "getHQNodeStockCount?node=hs_a", timeout=3))
+        if count < 1000:
+            raise ValueError("incomplete A-share universe")
+        pages = {}
+
+        def value(index):
+            page, offset = divmod(index, 100)
+            if page not in pages:
+                url = service + f"getHQNodeData?node=hs_a&num=100&sort=changepercent&asc=1&page={page + 1}"
+                rows = http_get_json(url, timeout=3)
+                values = [float(row["changepercent"]) for row in rows]
+                if len(values) != min(100, count - page * 100) or values != sorted(values):
+                    raise ValueError("incomplete market breadth page")
+                pages[page] = values
+            return pages[page][offset]
+
+        def boundary(include_zero):
+            lo, hi = 0, count
+            while lo < hi:
+                mid = (lo + hi) // 2
+                current = value(mid)
+                if current < 0 or (include_zero and current == 0):
+                    lo = mid + 1
+                else:
+                    hi = mid
+            return lo
+
+        down = boundary(False)
+        up = count - boundary(True)
+        if up + down > count or up + down == 0:
+            raise ValueError("market breadth is unavailable")
+        result = {"up": up, "down": down, "flat_or_inactive": count - up - down,
+                  "as_of": datetime.now(_CST).isoformat(timespec="seconds"), "source": "新浪A股行情"}
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        cache_set(key + ":retry", True)
+        return {**previous, "stale": True} if previous else {}
+    return cache_set(key, result)
 
 
 def classify_emotion(pool: list[dict[str, Any]], indices: list[dict[str, Any]]) -> dict[str, Any]:
@@ -242,30 +298,23 @@ def get_market_overview(date_str: str) -> dict[str, Any]:
                     pass
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        indices_request = executor.submit(fetch_indices)
+        indices_request = executor.submit(fetch_indices) if date_str == datetime.now(_CST).date().isoformat() else None
         pool_request = executor.submit(fetch_zt_pool, date_str)
-        indices = indices_request.result()
+        indices = indices_request.result() if indices_request else []
         pool = pool_request.result()
-    emotion = classify_emotion(pool, indices)
+    emotion = classify_emotion(pool, indices) if pool else {}
     try:
-        tracked = phase_tracker.update_and_classify(date_str, emotion)
-        emotion["phase"] = tracked["phase"]
-        emotion["label"] = tracked["label"]
-        emotion["color"] = tracked["color"]
-        advice = tracked["advice"]
-        sh_pct = indices[0]["pct"] if indices else 0.0
-        if sh_pct <= -1.0 and tracked["phase"] not in ("ice", "ebb"):
-            advice += "（指数偏弱，注意大盘系统性拖累）"
-        emotion["advice"] = advice
-        emotion["raw_phase"] = tracked["raw_phase"]
-        emotion["confirmed_days"] = tracked["confirmed_days"]
-        emotion["recent_trend"] = tracked["recent_trend"]
+        if emotion:
+            tracked = phase_tracker.update_and_classify(date_str, emotion)
+            emotion.update({key: tracked[key] for key in ("phase", "label", "color", "advice", "raw_phase", "confirmed_days", "recent_trend")})
+            if indices and indices[0]["pct"] <= -1.0 and tracked["phase"] not in ("ice", "ebb"):
+                emotion["advice"] += "（指数偏弱，注意大盘系统性拖累）"
     except Exception:
         pass
     total_amount = round(sum(i["amount_yi"] for i in indices[:2]), 2)  # 沪深两市成交额
     res = {
         "date": date_str,
-        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "updated_at": datetime.now(_CST).strftime("%H:%M:%S"),
         "indices": indices,
         "sh_sz_amount_yi": total_amount,
         "emotion": emotion,
@@ -541,6 +590,14 @@ def build_stock_advice(payload: dict[str, Any]) -> dict[str, Any]:
         action = "中性观望 / 等待确认"
     else:
         action = "谨慎防守 / 逢高减仓"
+    now = datetime.now(_CST)
+    today = now.date().isoformat()
+    cached = recommender.cached_recommendations(today) if date_str == today else {}
+    item = next((item for item in cached.get("list", []) if item["code"] == code), {})
+    plan = item.get("trade_plan") or {}
+    ready = plan.get("can_buy") and recommender._quote_is_current(item.get("quote") or {}, now) and is_trading_session(now)
+    if action == "偏多观察 / 逢分歧低吸" and not ready:
+        action = "偏多观察 / 等待入场确认"
 
     return {
         "code": code,
@@ -886,21 +943,106 @@ def format_alert_notification(alert: dict[str, Any], pos_info: dict[str, Any] | 
             code = str(alert.get("code") or "")
             pos_info = next((p for p in positions_manager.load_positions() if p.get("code") == code), None)
         if pos_info:
+            levels = alert.get("adjusted_levels") or pos_info
             lines.append(
-                f"参考位：成本 {pos_info.get('buy_price', '-')} | 止盈1 {pos_info.get('tp1', '-')} | 硬止损 {pos_info.get('stop_loss', '-')}"
+                f"参考位：成本 {pos_info.get('buy_price', '-')} | 止盈1 {levels.get('tp1', '-')} | 硬止损 {levels.get('stop_loss', '-')}"
             )
         lines.append("建议：核对原买入逻辑是否仍成立，按计划执行。")
-    lines.append(f"时间：{alert.get('time', '')}")
+    event_ts = alert.get("event_ts")
+    triggered = datetime.fromtimestamp(event_ts, _CST).strftime("%Y-%m-%d %H:%M:%S") if event_ts else alert.get("time", "")
+    lines.append(f"触发时间：{triggered}")
     return title, "\n".join(lines)
+
+
+_NOTIFY_WAKE = threading.Event()
+_NOTIFY_LOCK = threading.Lock()
+_NOTIFY_BUFFER: dict[tuple[str, str], dict[str, Any]] = {}
+_NOTIFY_RESULTS: dict[tuple[str, str], tuple[dict[str, Any], str, float]] = {}
+
+
+def _notification_destination(channel, cfg):
+    if channel == "email":
+        if not all(cfg.get(key) for key in ("smtp_host", "smtp_user", "smtp_pass", "email_to")):
+            return None
+        route = [cfg["smtp_host"], cfg.get("smtp_port") or 465, cfg["smtp_user"], cfg["email_to"]]
+    else:
+        if not (cfg.get("tg_bot_token") and cfg.get("tg_chat_id")):
+            return None
+        route = [cfg["tg_bot_token"].partition(":")[0], cfg["tg_chat_id"]]
+    return hashlib.sha256(json.dumps(route, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def dispatch_alert_notifications(alert: dict[str, Any]) -> None:
     cfg = load_notify_config()
+    destinations = {channel: _notification_destination(channel, cfg) for channel in ("email", "tg")}
+    if not should_send_tg_alert(alert, cfg):
+        destinations["tg"] = None
+    if not any(destinations.values()):
+        return
     title, body = format_alert_notification(alert)
-    if cfg.get("smtp_host") and cfg.get("smtp_user") and cfg.get("smtp_pass") and cfg.get("email_to"):
-        threading.Thread(target=_send_email_sync, args=(cfg, title, body), daemon=True).start()
-    if cfg.get("tg_bot_token") and cfg.get("tg_chat_id") and should_send_tg_alert(alert, cfg):
-        threading.Thread(target=_send_tg_sync, args=(cfg, title + "\n" + body), daemon=True).start()
+    alert_id = alert.setdefault("alert_id", uuid4().hex)
+    jobs = [dict(alert_id=alert_id, channel=channel, destination=destination, title=title, body=body,
+                 created_at=alert.get("event_ts") or time.time())
+            for channel, destination in destinations.items() if destination]
+    try:
+        notification_outbox.enqueue(jobs)
+    except (OSError, sqlite3.Error):
+        logging.warning("通知队列暂不可写，等待重试")
+        with _NOTIFY_LOCK:
+            _NOTIFY_BUFFER.update({(job["alert_id"], job["channel"]): job for job in jobs})
+    _NOTIFY_WAKE.set()
+
+
+def _flush_notifications():
+    with _NOTIFY_LOCK:
+        jobs = list(_NOTIFY_BUFFER.values())
+        results = list(_NOTIFY_RESULTS.values())
+    notification_outbox.enqueue(jobs)
+    for job, result, at in results:
+        notification_outbox.finish(job, result, at)
+    with _NOTIFY_LOCK:
+        for job in jobs:
+            _NOTIFY_BUFFER.pop((job["alert_id"], job["channel"]), None)
+        for job, _, _ in results:
+            _NOTIFY_RESULTS.pop((job["alert_id"], job["channel"]), None)
+
+
+def _deliver_notification(job):
+    cfg = load_notify_config()
+    channel = job["channel"]
+    if _notification_destination(channel, cfg) != job["destination"]:
+        result = "cancelled"
+    else:
+        try:
+            if channel == "email":
+                error = _send_email_sync(cfg, job["title"], job["body"])
+            else:
+                error = _send_tg_sync(cfg, job["title"] + "\n" + job["body"])
+            result = "retry" if error else "sent"
+        except Exception:
+            result = "retry"
+    # Persist the channel outcome before taking any more work, including when the DB is briefly busy.
+    with _NOTIFY_LOCK:
+        _NOTIFY_RESULTS[(job["alert_id"], channel)] = (job, result, time.time())
+
+
+def _deliver_notifications_once():
+    _flush_notifications()
+    jobs = notification_outbox.claim(time.time())
+    if jobs:
+        with ThreadPoolExecutor(max_workers=len(jobs)) as executor:
+            list(executor.map(_deliver_notification, jobs))
+        _flush_notifications()
+
+
+def _notification_loop():
+    while True:
+        _NOTIFY_WAKE.clear()
+        try:
+            _deliver_notifications_once()
+        except Exception:
+            logging.error("通知投递队列暂不可用，稍后重试")
+        _NOTIFY_WAKE.wait(5)
 
 
 def build_monitor_pool(force: bool = False) -> list[dict[str, Any]]:
@@ -1102,7 +1244,8 @@ def _detect_stock_anomaly(q: dict[str, Any], sources: list[str]) -> list[dict[st
 
 
 def _check_price_target_alerts(
-    q: dict[str, Any], target: dict[str, Any], sources: list[str]
+    q: dict[str, Any], target: dict[str, Any], sources: list[str], *, allow_entry: bool = True,
+    sector_pct: float | None = None, position_stop: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Check current price against optional watchlist buy/take-profit/stop-loss targets."""
     price = float(q.get("price") or 0)
@@ -1116,28 +1259,19 @@ def _check_price_target_alerts(
     stop_loss = _parse_opt_price(target.get("stop_loss"))
 
     signals: list[dict[str, str]] = []
+    zone = []
+    entry_stop = max(stop_loss or 0.0, position_stop)
     if buy_low is not None and buy_high is not None:
-        lo, hi = min(buy_low, buy_high), max(buy_low, buy_high)
-        if lo <= price <= hi:
-            signals.append({
-                "kind": "price_buy",
-                "direction": "到价低吸",
-                "signal": "到价低吸",
-                "detail": f"现价 {price:.2f} 进入预设低吸区间 [{lo:.2f} ~ {hi:.2f}]",
-            })
-    elif buy_high is not None and price <= buy_high:
+        zone = sorted((buy_low, buy_high))
+    elif buy_high is not None or buy_low is not None:
+        upper = buy_high if buy_high is not None else buy_low
+        zone = [round(entry_stop + 0.01, 2), upper]
+    if allow_entry and (not take_profit or price < take_profit) and not recommender.entry_blocker(
+        q, zone, entry_stop, sector_pct=sector_pct,
+    ):
         signals.append({
-            "kind": "price_buy",
-            "direction": "到价低吸",
-            "signal": "到价低吸",
-            "detail": f"现价 {price:.2f} 触及低吸上限 {buy_high:.2f}",
-        })
-    elif buy_low is not None and price <= buy_low:
-        signals.append({
-            "kind": "price_buy",
-            "direction": "到价低吸",
-            "signal": "到价低吸",
-            "detail": f"现价 {price:.2f} 触及低吸参考价 {buy_low:.2f}",
+            "kind": "price_buy", "direction": "低吸条件满足", "signal": "低吸条件满足",
+            "detail": f"现价 {price:.2f} 位于参考区间 [{zone[0]:.2f} ~ {zone[1]:.2f}]，盘中已有企稳迹象",
         })
 
     if take_profit is not None and price >= take_profit:
@@ -1156,35 +1290,51 @@ def _check_price_target_alerts(
             "detail": f"现价 {price:.2f} 跌破止损线 {stop_loss:.2f}，注意风控",
         })
 
-    now_ts = time.time()
     out: list[dict[str, Any]] = []
-    for s in signals:
-        ckey = f"{code}:{s['kind']}"
-        if now_ts - _ALERT_COOLDOWN.get(ckey, 0.0) < 600.0:
-            continue
-        _ALERT_COOLDOWN[ckey] = now_ts
-        out.append({
-            "code": code,
-            "name": q.get("name") or target.get("name") or code,
-            "price": price,
-            "pct": float(q.get("pct") or 0),
-            "vol_ratio": float(q.get("vol_ratio") or 0),
-            "turnover": float(q.get("turnover") or 0),
-            "sources": sources,
-            "time": datetime.now().strftime("%H:%M:%S"),
-            **s,
-        })
+    active = {s["kind"] for s in signals}
+    with _MONITOR_LOCK:
+        for kind in ("price_buy", "price_tp", "price_sl"):
+            if kind == "price_buy" and not allow_entry and zone and zone[0] <= price <= zone[1]:
+                continue
+            if kind not in active:
+                _ALERT_COOLDOWN.pop(f"{code}:{kind}", None)
+        for s in signals:
+            ckey = f"{code}:{s['kind']}"
+            if ckey in _ALERT_COOLDOWN:
+                continue
+            _ALERT_COOLDOWN[ckey] = time.time()
+            out.append({
+                "code": code,
+                "name": q.get("name") or target.get("name") or code,
+                "price": price,
+                "pct": float(q.get("pct") or 0),
+                "vol_ratio": float(q.get("vol_ratio") or 0),
+                "turnover": float(q.get("turnover") or 0),
+                "sources": sources,
+                "time": datetime.now(_CST).strftime("%H:%M:%S"),
+                **s,
+            })
     return out
 
 
 def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
     global _MONITOR_LAST_SCAN, _MONITOR_POOL_ITEMS
     pool = build_monitor_pool(force=force_pool)
-    codes = dict.fromkeys(p["code"] for p in pool + positions_manager.load_positions())
+    positions = positions_manager.load_positions()
+    codes = dict.fromkeys(p["code"] for p in pool + positions)
     quotes = fetch_batch_quotes(list(codes))
     wl_map = {w["code"]: w for w in load_watchlist()}
-    enriched_positions, pos_alerts = positions_manager.evaluate_positions(quotes, _ALERT_COOLDOWN)
+    dividends = get_position_distributions(positions, datetime.now(_CST))
+    now = datetime.now(_CST)
+    live = is_trading_session(now)
+    enriched_positions, pos_alerts = positions_manager.evaluate_positions(
+        quotes, _ALERT_COOLDOWN, now.date().isoformat(),
+        dividends=dividends, is_holiday=is_cn_market_holiday,
+        alerts_enabled=live, quote_now=now, market_live=live,
+    )
     pos_map = {pos["code"]: pos for pos in enriched_positions}
+    recs = recommender.cached_recommendations(now.date().isoformat())
+    rec_by_code = {item["code"]: item for item in recs.get("list", [])}
 
     merged_pool = []
     new_alerts = []
@@ -1201,23 +1351,42 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
             "vol_ratio": q.get("vol_ratio", 0),
             "turnover": q.get("turnover", 0),
             "amount_yi": q.get("amount_yi", 0),
+            "quote_day": q.get("quote_day"),
+            "quote_time": q.get("quote_time"),
+            "quote_second": q.get("quote_second"),
         }
         for key in ("buy_low", "buy_high", "take_profit", "stop_loss"):
             if key in w_item:
                 item[key] = w_item[key]
         if pos_item:
             item["pos_buy_price"] = pos_item.get("buy_price")
-            item["pos_tp1"] = pos_item.get("tp1")
-            item["pos_stop_loss"] = pos_item.get("stop_loss")
+            levels = pos_item["adjusted_levels"]
+            item["pos_tp1"] = levels["tp1"]
+            item["pos_stop_loss"] = levels["stop_loss"]
+            item["pos_corporate_status"] = pos_item["corporate_action_status"]
+            item["pos_dividend_per_share"] = pos_item["dividend_per_share"]
+            item["pos_quote_status"] = pos_item["quote_status"]
+            item["price"] = pos_item["current_price"]
+            for field in ("quote_day", "quote_time", "quote_second"):
+                item[field] = pos_item[field]
         merged_pool.append(item)
-        if q:
+        if live and market_quotes.is_current(q, now):
             alerts = _detect_stock_anomaly(q, p["sources"])
             if w_item:
-                alerts.extend(_check_price_target_alerts(q, w_item, p["sources"]))
+                plan = rec_by_code.get(p["code"], {})
+                trade = plan.get("trade_plan") or {}
+                allow_entry = bool(
+                    trade.get("entry_eligible") and not recs.get("entry_data_issue")
+                    and (not pos_item or pos_item["corporate_action_status"] == "ready")
+                )
+                alerts.extend(_check_price_target_alerts(
+                    q, w_item, p["sources"], allow_entry=allow_entry,
+                    sector_pct=(plan.get("sector") or {}).get("pct"),
+                    position_stop=(pos_item.get("adjusted_levels") or {}).get("stop_loss", 0.0),
+                ))
             new_alerts.extend(alerts)
 
-    now = datetime.now(_CST)
-    if enriched_positions and is_trading_session(now):
+    if enriched_positions and live:
         try:
             sectors = _SECTOR_SNAPSHOTS["industry"]
             # Read the last completed snapshot without a second upstream request.
@@ -1234,13 +1403,7 @@ def scan_monitor_once(force_pool: bool = False) -> dict[str, Any]:
         _MONITOR_LAST_SCAN = datetime.now(_CST).strftime("%H:%M:%S")
         cache_set("monitor:pet_scan", {"ts": time.time(), "positions": enriched_positions})
         _MONITOR_POOL_ITEMS = merged_pool
-        if new_alerts:
-            for a in new_alerts:
-                a["event_ts"] = time.time()
-                _MONITOR_ALERTS.insert(0, a)
-                dispatch_alert_notifications(a)
-            del _MONITOR_ALERTS[80:]
-    _journal_alerts(new_alerts)
+    _publish_alerts(new_alerts)
 
     return {
         "enabled": _MONITOR_ENABLED,
@@ -1357,6 +1520,56 @@ def is_trading_session(now: datetime | None = None) -> bool:
     return bool(get_market_status(now)["trading_session"])
 
 
+def get_position_distributions(positions, now):
+    def load(position):
+        code = position["code"]
+        key = f"distributions:{code}:{position['buy_date']}"
+        current_day = now.date().isoformat()
+        cached = cache_get(key, 6 * 3600) or {}
+        if cached.get("day") == current_day:
+            return code, {"status": "ready", "events": cached["events"]}
+        previous = (cache_get(key, float("inf")) or {}).get("events", [])
+        if cache_get(key + ":retry", 300):
+            return code, {"status": "unavailable", "events": previous}
+        try:
+            events = corporate_actions.fetch_distributions(code, http_get_json, position["buy_date"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            cache_set(key + ":retry", True)
+            return code, {"status": "unavailable", "events": previous}
+        cache_set(key, {"day": current_day, "events": events})
+        return code, {"status": "ready", "events": events}
+
+    if not positions:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(8, len(positions))) as executor:
+        return dict(executor.map(load, positions))
+
+
+def positions_view(positions, quotes):
+    dividends = get_position_distributions(positions, datetime.now(_CST))
+    now = datetime.now(_CST)
+    enriched, _ = positions_manager.evaluate_positions(
+        quotes, {}, now.date().isoformat(), change_state={}, alerts_enabled=False,
+        dividends=dividends, is_holiday=is_cn_market_holiday, quote_now=now, market_live=is_trading_session(now),
+    )
+    return enriched
+
+
+def completed_daily_bars(bars):
+    now = datetime.now(_CST)
+    today = now.date().isoformat()
+    return [bar for bar in bars if bar["date"] < today or (bar["date"] == today and now.strftime("%H%M") >= "1505")]
+
+
+def signal_bars(code):
+    key = f"signal:kline:{code}"
+    rows = cache_get(key, KLINE_CACHE_SECONDS)
+    if rows is None:
+        rows = strategy_backtest.fetch_kline(code, days=100, timeout=5, adjusted=False)
+        cache_set(key, rows)
+    return completed_daily_bars(rows)
+
+
 def notify_new_admitted_records(ds: dict[str, Any], date_str: str = "") -> list[dict[str, Any]]:
     """检查决策集中的『准入关注』股票，仅对当天尚未推送过的新标的发送通知。"""
     records = ds.get("records") or []
@@ -1425,14 +1638,7 @@ def notify_new_admitted_records(ds: dict[str, Any], date_str: str = "") -> list[
             except Exception:
                 pass
 
-    if new_alerts:
-        with _MONITOR_LOCK:
-            for a in new_alerts:
-                a["event_ts"] = time.time()
-                _MONITOR_ALERTS.insert(0, a)
-                dispatch_alert_notifications(a)
-            del _MONITOR_ALERTS[80:]
-    _journal_alerts(new_alerts)
+    _publish_alerts(new_alerts)
     return new_alerts
 
 
@@ -1443,7 +1649,7 @@ def _run_monitor_cycle(now: datetime | None = None) -> bool:
         return False
     scan_monitor_once(force_pool=False)
     now_ts = time.time()
-    if now_ts - _LAST_ADMITTED_CHECK_TS >= 600.0:
+    if now_ts - _LAST_ADMITTED_CHECK_TS >= recommender.RECS_CACHE_TTL:
         _LAST_ADMITTED_CHECK_TS = now_ts
         try:
             recs = recommender.request_recommendations(datetime.now(_CST).date().isoformat())
@@ -1458,7 +1664,17 @@ def _run_monitor_cycle(now: datetime | None = None) -> bool:
 _TRADE_LOCK = threading.Lock()
 
 
-def _journal_alerts(alerts):
+def _publish_alerts(alerts):
+    if not alerts:
+        return
+    with _MONITOR_LOCK:
+        for alert in alerts:
+            alert["event_ts"] = time.time()
+            alert["alert_id"] = uuid4().hex
+            _MONITOR_ALERTS.insert(0, alert)
+        del _MONITOR_ALERTS[80:]
+    for alert in alerts:
+        dispatch_alert_notifications(alert)
     try:
         assistant.record_alerts(alerts, datetime.now(_CST))
     except Exception:
@@ -1471,19 +1687,26 @@ def _edit_position(payload, remove=False):
     for field in ("fee", "fill_price", "sell_price"):
         payload[field] = assistant.optional_number(payload.get(field), field == "fee")
     now = datetime.now(_CST)
-    if not payload.get("buy_date"):
-        payload["buy_date"] = now.date().isoformat()
     with _TRADE_LOCK, positions_manager._LOCK:
         before = next((p for p in positions_manager.load_positions() if p["code"] == code), None)
+        if before:
+            size = 0 if remove else positions_manager._parse_int(payload.get("shares"), before["shares"])
+            sell_price = payload["sell_price"] if remove else payload["fill_price"]
+            if sell_price and size < before["shares"]:
+                sellable = sum(lot["shares"] for lot in before["lots"] if lot["date"] < now.date().isoformat())
+                if before["shares"] - size > sellable:
+                    raise ValueError(f"本次卖出超过可卖数量 {sellable} 股（T+1）")
         # Fail before editing holdings when the journal directory is unavailable.
         with assistant.journal():
             pass
         if remove:
+            actions = get_position_distributions([before], now).get(code, {}) if before else {}
             items = positions_manager.remove_position(
-                code, sell_price=payload["sell_price"], reason=str(payload.get("reason") or "").strip()
+                code, sell_price=payload["sell_price"], reason=str(payload.get("reason") or "").strip(),
+                events=actions.get("events", []), is_holiday=is_cn_market_holiday,
             )
         else:
-            items = positions_manager.upsert_position(payload)
+            items = positions_manager.upsert_position(payload, fill_date=now.date().isoformat())
         after = next((p for p in items if p["code"] == code), None)
         try:
             assistant.trade(before, after, payload, now)
@@ -1530,11 +1753,23 @@ def _daily_cycle(now):
                     q.get("code") == "000001" and closed(q) for q in indices
                 ):
                     return
+        distribution_positions = list(positions)
+        if kind == "brief_close":
+            with assistant.journal() as con:
+                previous = next(iter(assistant.records(con, prev, "snapshot")), {})
+            current_codes = {p["code"] for p in positions}
+            distribution_positions.extend({"code": code, "buy_date": prev} for code in previous.keys() - current_codes)
+        distributions = get_position_distributions(distribution_positions, now)
         with _TRADE_LOCK:
             current = positions_manager.load_positions()
             if current != positions:
                 return
-            assistant.publish(now, kind, prev, positions, load_watchlist(), quotes, indices)
+            enriched, _ = positions_manager.evaluate_positions(
+                quotes, {}, today, alerts_enabled=False, dividends=distributions, is_holiday=is_cn_market_holiday,
+                quote_now=now, market_live=False,
+            )
+            assistant.publish(now, kind, prev, enriched, load_watchlist(), quotes, indices,
+                              distributions={code: data["events"] for code, data in distributions.items()})
     if is_trading_session(now) or scheduled == "brief_open":
         # Resolve industry membership off the scan thread, at most one lookup per cycle.
         for p in positions_manager.load_positions():
@@ -1574,6 +1809,22 @@ def _pet_reports():
     except Exception:
         logging.exception("行情简报读取失败")
         return {"reports": [], "reports_error": True}
+
+
+def _monitor_alert_history(in_memory):
+    alerts = in_memory
+    try:
+        if len(alerts) < 80:
+            in_memory_keys = {a.get("alert_id") or (a.get("code"), a.get("kind"), a.get("event_ts")) for a in alerts}
+            alerts = (alerts + [a for a in assistant.recent_alerts(datetime.now(_CST))
+                                if (a.get("alert_id") or (a.get("code"), a.get("kind"), a.get("event_ts"))) not in in_memory_keys])[:80]
+        states = notification_outbox.states([a["alert_id"] for a in alerts if a.get("alert_id")])
+    except (OSError, sqlite3.Error):
+        states = {}
+    with _NOTIFY_LOCK:
+        for alert_id, channel in _NOTIFY_BUFFER:
+            states.setdefault(alert_id, {}).setdefault(channel, {"status": "pending", "attempts": 0})
+    return [{**alert, "delivery": states.get(alert.get("alert_id"), {})} for alert in alerts]
 
 
 def _monitor_loop() -> None:
@@ -1711,7 +1962,14 @@ class AppHandler(SimpleHTTPRequestHandler):
                 last_scan = _MONITOR_LAST_SCAN
                 enabled = _MONITOR_ENABLED
                 pet_scan = cache_get("monitor:pet_scan", float("inf")) if qs.get("pet") == ["1"] else None
-            mkt = get_market_status()
+            now = datetime.now(_CST)
+            mkt = get_market_status(now)
+            if mkt["trading_session"]:
+                pool_copy = [
+                    {**item, "pos_quote_status": "stale"} if item.get("pos_buy_price")
+                    and item.get("price") and not market_quotes.is_current(item, now) else item
+                    for item in pool_copy
+                ]
             self._send_json({
                 "enabled": enabled,
                 "trading_session": mkt["trading_session"],
@@ -1723,7 +1981,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 **(_pet_reports() if qs.get("pet")==["1"] else {}),
                 **(_pet_feed(qs) if qs.get("pet")==["1"] else {}),
                 "pool": pool_copy,
-                "alerts": alerts_copy,
+                "alerts": _monitor_alert_history(alerts_copy),
                 "sector_snapshots": (cache_get("monitor:pool_data", float("inf")) or {}).get("sector_snapshots", {}),
                 "watchlist": load_watchlist(),
                 "notify": masked_notify_config(),
@@ -1737,7 +1995,7 @@ class AppHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/positions":
             pos_list = positions_manager.load_positions()
             quotes = fetch_batch_quotes([p["code"] for p in pos_list]) if pos_list else {}
-            enriched, _ = positions_manager.evaluate_positions(quotes, {}, change_state={})
+            enriched = positions_view(pos_list, quotes)
             self._send_json({"list": enriched, "reviews": positions_manager.load_trade_reviews(20)})
             return
 
@@ -1771,13 +2029,13 @@ class AppHandler(SimpleHTTPRequestHandler):
                 return
 
             try:
-                klines = get_cached_kline(norm_code, days=days)
+                klines = completed_daily_bars(get_cached_kline(norm_code, days=days))
             except Exception as e:
                 self._send_json({"error": f"获取K线失败: {e}"}, 502)
                 return
             try:
                 result = strategy_backtest.run_backtest(
-                    klines, strategy_name=strategy, short_risk=short_risk
+                    klines, strategy_name=strategy, short_risk=short_risk, code=norm_code,
                 )
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
@@ -1791,7 +2049,7 @@ class AppHandler(SimpleHTTPRequestHandler):
             return
 
         if parsed.path == "/api/recommendations":
-            date_str = (qs.get("date") or [datetime.now().strftime("%Y-%m-%d")])[0].strip()
+            date_str = (qs.get("date") or [datetime.now(_CST).date().isoformat()])[0].strip()
             try:
                 date_str = datetime.strptime(date_str, "%Y-%m-%d").date().isoformat()
             except ValueError:
@@ -1805,7 +2063,7 @@ class AppHandler(SimpleHTTPRequestHandler):
             return
 
         if parsed.path in ("/api/dataset", "/api/dataset/export"):
-            date_str = (qs.get("date") or [datetime.now().strftime("%Y-%m-%d")])[0].strip()
+            date_str = (qs.get("date") or [datetime.now(_CST).date().isoformat()])[0].strip()
             try:
                 date_str = datetime.strptime(date_str, "%Y-%m-%d").date().isoformat()
             except ValueError:
@@ -1831,7 +2089,9 @@ class AppHandler(SimpleHTTPRequestHandler):
                         })
                     return
                 ds = dataset_builder.build_decision_dataset(recs)
-                notify_new_admitted_records(ds, date_str)
+                if not recs.get("historical") and not recs.get("stale"):
+                    notify_new_admitted_records(ds, date_str)
+                ds["message"] = recs.get("message", "")
                 ds["status"] = recs.get("status", "ready")
                 ds["pending"] = bool(recs.get("pending"))
                 ds["stale"] = bool(recs.get("stale"))
@@ -1873,7 +2133,9 @@ class AppHandler(SimpleHTTPRequestHandler):
             max_eval = max(1, min(max_eval, 200))
             try:
                 stats = signal_tracker.evaluate_history(
-                    get_cached_kline, max_eval=max_eval
+                    signal_bars, max_eval=max_eval,
+                    fetch_distributions=lambda code, since: corporate_actions.fetch_distributions(code, http_get_json, since),
+                    next_session=lambda day: positions_manager.next_trading_date(day, is_cn_market_holiday),
                 )
                 self._send_json(stats)
             except Exception as e:
@@ -1994,7 +2256,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 items = _edit_position(payload)
                 scan_monitor_once(force_pool=True)
                 quotes = fetch_batch_quotes([p["code"] for p in items])
-                enriched, _ = positions_manager.evaluate_positions(quotes, {}, change_state={})
+                enriched = positions_view(items, quotes)
                 self._send_json({"list": enriched})
             except ValueError as e:
                 self._send_json({"error": str(e)}, 400)
@@ -2078,6 +2340,7 @@ def main() -> None:
     server = ThreadingHTTPServer((host, port), AppHandler)
     threading.Thread(target=_monitor_loop, daemon=True).start()
     threading.Thread(target=_daily_loop, daemon=True).start()
+    threading.Thread(target=_notification_loop, daemon=True).start()
     print(f"游资动向本地服务已启动: http://{host}:{port}/index.html")
     try:
         server.serve_forever()

@@ -12,6 +12,7 @@ signal_history.json
 market_phase_history.json
 sector_cache/
 recommendation_snapshot.json
+recommendation_history/
 cn_holidays_cache.json
 admitted_notified_cache.json
 win_widget_config.json

@@ -99,31 +99,28 @@ def build_three_stage_plan(item: dict[str, Any], market: dict[str, Any]) -> dict
 
     risk_notices = list(intel.get("risk_notices") or [])
     has_risk_notice = len(risk_notices) > 0
-    high_risk = ("高位派发风险" in risk_tags) or (chip_type == "高位派发警戒" and mf_type in ("主力兑现撤离", "散户博弈偏散"))
+    high_risk = bool(trade_plan.get("risk_block") or item.get("high_risk") or "高位派发风险" in risk_tags)
 
     # 1. 买前准入判定 (pre_buy)
-    if phase in ("ebb", "ice") or high_risk or has_risk_notice or score < 45:
-        gate_status = "剔除回避" if (high_risk or has_risk_notice or score < 45 or mf_type == "主力兑现撤离") else "仅低吸观察"
-    elif score >= 68 and mf_type not in ("主力兑现撤离", "散户博弈偏散"):
-        gate_status = "准入关注"
-    elif score >= 55:
-        gate_status = "仅低吸观察"
-    else:
+    if high_risk or has_risk_notice or score < 45:
         gate_status = "剔除回避"
+    elif trade_plan.get("can_buy") is True and phase in ("ignite", "rally", "repair"):
+        gate_status = "准入关注"
+    else:
+        gate_status = "仅低吸观察"
 
     checklist = [
         {"item": "大盘环境", "ok": phase in ("ignite", "rally", "repair"), "text": f"{phase_label}期"},
         {"item": "主力性质", "ok": mf_type in ("游资机构共振", "机构主导", "一线游资主导", "资金净流入"), "text": mf_type},
         {"item": "筹码结构", "ok": chip_type in ("低位集中吸筹", "中继健康换手", "低位待突破"), "text": chip_type},
         {"item": "公告排雷", "ok": not has_risk_notice, "text": "无风险公告" if not has_risk_notice else f"{len(risk_notices)}条风险公告"},
+        {"item": "入场确认", "ok": gate_status == "准入关注", "text": trade_plan.get("entry_reason") or gate_status},
     ]
 
     # 2. 买中目标与仓位 (in_buy)
     cap_pct = _regime_position_cap(phase)
-    if gate_status == "剔除回避":
+    if gate_status != "准入关注":
         position_pct = 0
-    elif gate_status == "仅低吸观察":
-        position_pct = min(cap_pct, 10)
     else:
         position_pct = cap_pct if score >= 75 else max(10, int(cap_pct * 0.7))
 
@@ -134,12 +131,7 @@ def build_three_stage_plan(item: dict[str, Any], market: dict[str, Any]) -> dict
     else:
         breakout_price = 0.0
 
-    if position_pct == 0:
-        entry_condition = f"大盘「{phase_label}」或标的处于风险期，暂不开仓"
-    elif chip_type in ("低位集中吸筹", "低位待突破"):
-        entry_condition = f"回踩 {buy_zone[0]}~{buy_zone[1]} 缩量企稳低吸，或放量突破 {breakout_price}（量比≥1.5）"
-    else:
-        entry_condition = f"分时回踩均价线不破且处于 {buy_zone[0]}~{buy_zone[1]} 区间分批介入"
+    entry_condition = trade_plan.get("entry_reason") or ("入场条件满足" if position_pct else "暂未达到开仓条件")
 
     # 3. 买后卖出目标 (post_buy)
     stop_loss = float(trade_plan.get("stop_loss") or (round(price * 0.96, 2) if price > 0 else 0.0))
@@ -149,7 +141,7 @@ def build_three_stage_plan(item: dict[str, Any], market: dict[str, Any]) -> dict
     else:
         tp2 = 0.0
 
-    trailing_rule = "冲高获利后若从高点回撤≥3%或收盘跌破MA5则移动止盈"
+    trailing_rule = "曾浮盈至少3%且从持仓含息高点回撤达到设定比例时提醒"
     if mf_type in ("散户博弈偏散", "主力兑现撤离"):
         trailing_rule = "筹码偏散/主力分歧，触及止盈1建议直接兑现不恋战"
 

@@ -82,8 +82,8 @@ class TestRecommender(unittest.TestCase):
         self.assertNotIn("600002", codes)
         self.assertNotIn("600003", codes)
         self.assertNotIn("600004", codes)
-        self.assertEqual(codes[0], "600005")  # 自选 + 龙虎榜 highest priority
-        self.assertEqual(codes[1], "600006")  # 3-source overlap second
+        self.assertEqual(codes[0], "600006")  # 多源信号优先于单独的自选加成
+        self.assertEqual(codes[1], "600005")
 
     def test_news_relevance_no_generic_policy_pollution(self) -> None:
         news_items = [
@@ -348,7 +348,7 @@ class TestRecommender(unittest.TestCase):
                 "bar_count": 80,
                 "tech_score_delta": 10,
                 "trend_label": "多头趋势",
-                "indicators": {"ma5": 39.2, "ma10": 38.5, "ma20": 37.5, "rsi14": 62.0},
+                "indicators": {"ma5": 40.1, "ma10": 38.5, "ma20": 37.5, "rsi14": 62.0},
                 "levels": {"ma20": 37.5, "support": 38.2, "resistance": 43.0},
                 "chip_distribution": {"avg_cost": 37.8, "profit_ratio": 72.0, "concentration_90": 9.5},
                 "tech_signals": ["均线多头"],

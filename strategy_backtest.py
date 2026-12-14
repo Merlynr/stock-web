@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 COMMISSION_RATE = 0.00025
-STAMP_TAX_RATE = 0.001
+STAMP_TAX_RATE = 0.0005
 SLIPPAGE = 0.0005
 LOT_SIZE = 100
 MIN_BARS = 25
@@ -31,6 +31,36 @@ STRATEGIES: tuple[str, ...] = (
     "ma_converge",
     "macd_divergence",
 )
+
+
+def limit_move(code: str) -> float:
+    if code.startswith(("4", "8", "92")):
+        return 0.295
+    if code.startswith(("30", "68")):
+        return 0.195
+    return 0.095
+
+
+def blocked_fill(bar, prev_close, code, *, buy):
+    """Conservatively skip one-price limit boards and known zero-volume sessions."""
+    if bar.get("volume") == 0 or bar["open"] <= 0:
+        return True
+    if prev_close <= 0 or abs(bar["high"] - bar["low"]) > 0.00001:
+        return False
+    move = bar["open"] / prev_close - 1.0
+    return move >= limit_move(code) if buy else move <= -limit_move(code)
+
+
+def risk_fill_price(open_price, high_price, low_price, stop, target):
+    if stop > 0 and open_price <= stop:
+        return open_price, "sl"
+    if target > 0 and open_price >= target:
+        return open_price, "tp"
+    if stop > 0 and 0 < low_price <= stop:
+        return stop, "sl"
+    if target > 0 and high_price >= target:
+        return target, "tp"
+    return None, "none"
 
 
 def _norm_code(raw: str) -> str:
@@ -87,10 +117,12 @@ def _http_get_json(url: str, headers: dict[str, str], timeout: float) -> dict[st
     return json.loads(raw)
 
 
-def _fetch_tencent_kline(symbol: str, n_days: int, timeout: float) -> list[dict[str, Any]]:
+def _fetch_tencent_kline(symbol: str, n_days: int, timeout: float, adjusted: bool = True) -> list[dict[str, Any]]:
+    route = "fqkline/get" if adjusted else "kline/kline"
+    suffix = ",qfq" if adjusted else ""
     url = (
-        f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-        f"?param={symbol},day,,,{n_days},qfq"
+        f"https://web.ifzq.gtimg.cn/appstock/app/{route}"
+        f"?param={symbol},day,,,{n_days}{suffix}"
     )
     payload = _http_get_json(
         url,
@@ -105,15 +137,15 @@ def _fetch_tencent_kline(symbol: str, n_days: int, timeout: float) -> list[dict[
     )
     data = payload.get("data") or {}
     sym_data = data.get(symbol) or {}
-    rows = sym_data.get("qfqday") or sym_data.get("day") or []
+    rows = (sym_data.get("qfqday") if adjusted else None) or sym_data.get("day") or []
     return _parse_kline_rows(rows)
 
 
-def _fetch_eastmoney_kline(secid: str, n_days: int, timeout: float) -> list[dict[str, Any]]:
+def _fetch_eastmoney_kline(secid: str, n_days: int, timeout: float, adjusted: bool = True) -> list[dict[str, Any]]:
     url = (
         f"https://push2his.eastmoney.com/api/qt/stock/kline/get"
         f"?secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
-        f"&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=1&end=20500101&lmt={n_days}"
+        f"&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt={int(adjusted)}&end=20500101&lmt={n_days}"
     )
     payload = _http_get_json(
         url,
@@ -131,7 +163,7 @@ def _fetch_eastmoney_kline(secid: str, n_days: int, timeout: float) -> list[dict
     return _parse_kline_rows(rows)
 
 
-def fetch_kline(code: str, days: int = 130, timeout: float = 10.0) -> list[dict[str, Any]]:
+def fetch_kline(code: str, days: int = 130, timeout: float = 10.0, *, adjusted: bool = True) -> list[dict[str, Any]]:
     """Fetch forward-adjusted (qfq) daily K-lines with Tencent primary and Eastmoney fallback.
 
     Supports 6-digit A-share codes (e.g. '600519', '000001', '300750') as well
@@ -148,7 +180,7 @@ def fetch_kline(code: str, days: int = 130, timeout: float = 10.0) -> list[dict[
         if not arg:
             continue
         try:
-            klines = fetcher(arg, n_days, timeout)
+            klines = fetcher(arg, n_days, timeout) if adjusted else fetcher(arg, n_days, timeout, adjusted=False)
             if klines:
                 return klines
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
@@ -169,6 +201,7 @@ class Lot:
     buy_date: str
     buy_idx: int
     sellable_from: int
+    pending_stop: bool = False
 
 
 class Portfolio:
@@ -267,6 +300,8 @@ class Portfolio:
         take_profit: float = 0.06,
         stop_loss: float = 0.04,
         max_hold_days: int = 5,
+        *,
+        can_sell: bool = True,
     ) -> int:
         """Apply short-term take-profit (+6%), stop-loss (-4%), and time-stop (5d) on T+1 unlocked lots."""
         if close_price <= 0 or not self.lots:
@@ -282,11 +317,14 @@ class Portfolio:
             tp_target = lot.buy_price * (1.0 + take_profit)
             sl_target = lot.buy_price * (1.0 - stop_loss)
             fill_price = None
-            if low_price > 0 and low_price <= sl_target:
-                fill_price = min(open_price, sl_target) if open_price > 0 else sl_target
-            elif high_price >= tp_target:
-                fill_price = max(open_price, tp_target) if open_price > 0 else tp_target
-            elif (day_idx - lot.buy_idx) >= max_hold_days:
+            fill_price, hit = risk_fill_price(open_price, high_price, low_price, sl_target, tp_target)
+            if not can_sell:
+                lot.pending_stop |= hit == "sl"
+                remaining_lots.append(lot)
+                continue
+            if lot.pending_stop:
+                fill_price = open_price
+            if fill_price is None and (day_idx - lot.buy_idx) >= max_hold_days:
                 fill_price = close_price
 
             if fill_price is None:
@@ -562,6 +600,9 @@ def run_backtest(
     strategy_name: str = "ma_cross",
     init_cash: float = 1_000_000.0,
     short_risk: bool = False,
+    *,
+    code: str = "",
+    evaluate_from: int = 0,
 ) -> dict[str, Any]:
     """Run a pure T+1 A-share backtest on daily K-lines.
 
@@ -603,9 +644,10 @@ def run_backtest(
             "recent_trades": [],
         }
 
-    start_date = bars[0]["date"]
+    evaluate_from = min(max(evaluate_from, 0), n - 1)
+    start_date = bars[evaluate_from]["date"]
     end_date = bars[-1]["date"]
-    first_close = bars[0]["close"]
+    first_close = bars[evaluate_from]["close"]
     last_close = bars[-1]["close"]
     benchmark_return = (
         round((last_close / first_close - 1.0) * 100.0, 2)
@@ -618,7 +660,7 @@ def run_backtest(
             "strategy": strategy_name,
             "start_date": start_date,
             "end_date": end_date,
-            "trading_days": n,
+            "trading_days": n - evaluate_from,
             "total_return": 0.0,
             "benchmark_return": benchmark_return,
             "max_drawdown": 0.0,
@@ -634,12 +676,21 @@ def run_backtest(
     nav: list[float] = []
     last_valid_close = first_close if first_close > 0 else 0.0
 
-    for i, bar in enumerate(bars):
+    pending_sell = False
+    for i in range(evaluate_from, n):
+        bar = bars[i]
         close = bar["close"]
         date_str = bar["date"]
         if close > 0:
             last_valid_close = close
-            if short_risk:
+            prev_close = bars[i - 1]["close"] if i else 0.0
+            signal = signals[i - 1] if i else "hold"
+            pending_sell = pending_sell or (signal == "sell" and portfolio.total_shares > 0)
+            can_sell = not blocked_fill(bar, prev_close, code, buy=False)
+            if pending_sell and can_sell:
+                portfolio.sell_all_sellable(i, date_str, bar["open"])
+                pending_sell = portfolio.total_shares > 0
+            if short_risk and bar["volume"] > 0 and bar["open"] > 0:
                 portfolio.sell_if_risk_triggered(
                     i,
                     date_str,
@@ -647,12 +698,10 @@ def run_backtest(
                     bar["high"],
                     bar["low"],
                     close,
+                    can_sell=can_sell,
                 )
-            sig = signals[i]
-            if sig == "buy":
-                portfolio.buy(i, date_str, close)
-            elif sig == "sell":
-                portfolio.sell_all_sellable(i, date_str, close)
+            if signal == "buy" and not pending_sell and not blocked_fill(bar, prev_close, code, buy=True):
+                portfolio.buy(i, date_str, bar["open"])
 
         # Mark-to-market ALL held lots (including T+1 locked lots) at current/last valid close.
         # At end_of_data (i == n - 1), locked lots are marked at final close rather than zeroed out.
@@ -681,7 +730,7 @@ def run_backtest(
         "strategy": strategy_name,
         "start_date": start_date,
         "end_date": end_date,
-        "trading_days": n,
+        "trading_days": n - evaluate_from,
         "total_return": total_return,
         "benchmark_return": benchmark_return,
         "max_drawdown": max_drawdown,

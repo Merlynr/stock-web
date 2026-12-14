@@ -7,7 +7,8 @@ forward returns plus take-profit / stop-loss hit outcomes.
 
 from __future__ import annotations
 
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -15,9 +16,12 @@ from pathlib import Path
 import tempfile
 from typing import Any, Callable
 
+import strategy_backtest
+
 _MAX_RECORDS = 300
 
 DEFAULT_HISTORY_PATH = Path(__file__).resolve().parent / "signal_history.json"
+_CST = timezone(timedelta(hours=8))
 
 
 def _normalize_date(date_str: Any) -> str:
@@ -98,6 +102,11 @@ def _sanitize_signal(raw: Any, fallback_date: str | None = None) -> dict[str, An
         "buy_zone": _normalize_buy_zone(buy_zone_raw),
         "take_profit": round(max(0.0, _safe_float(tp_raw, 0.0)), 4),
         "stop_loss": round(max(0.0, _safe_float(sl_raw, 0.0)), 4),
+        "captured_at": str(raw.get("captured_at") or ""),
+        "entry_confirmed": raw.get("entry_confirmed", trade_plan.get("can_buy")) is True,
+        "quote_day": raw.get("quote_day") or quote.get("quote_day"),
+        "quote_time": raw.get("quote_time") or quote.get("quote_time"),
+        "entry_reason": str(raw.get("entry_reason") or trade_plan.get("entry_reason") or ""),
     }
 
 
@@ -108,7 +117,12 @@ def _dedup_sort_and_cap(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         cleaned = _sanitize_signal(rec)
         if cleaned is None:
             continue
-        by_key[(cleaned["date"], cleaned["code"])] = cleaned
+        key = cleaned["date"], cleaned["code"]
+        existing = by_key.get(key)
+        if existing and existing["captured_at"]:
+            if not cleaned["captured_at"] or existing["entry_confirmed"] or not cleaned["entry_confirmed"]:
+                continue
+        by_key[key] = cleaned
 
     ordered = sorted(by_key.values(), key=lambda r: (r["date"], r["code"]))
     if len(ordered) > _MAX_RECORDS:
@@ -175,9 +189,15 @@ def record_recommendations(
     date_str: str,
     items: list[dict[str, Any]] | None,
     history_path: str | os.PathLike[str] | None = None,
+    *,
+    captured_at: str = "",
 ) -> list[dict[str, Any]]:
     """Record recommended stocks for date_str, deduplicated by (date, code)."""
     norm_date = _normalize_date(date_str)
+    if captured_at:
+        stamp = datetime.fromisoformat(captured_at)
+        if stamp.tzinfo is None or stamp.astimezone(_CST).date().isoformat() != norm_date:
+            raise ValueError("signal captured outside the requested trading day")
     existing = load_signals(history_path)
     if not items:
         return existing
@@ -187,6 +207,8 @@ def record_recommendations(
         cleaned = _sanitize_signal(item, fallback_date=norm_date)
         if cleaned is not None:
             cleaned["date"] = norm_date
+            if captured_at:
+                cleaned["captured_at"] = captured_at
             new_records.append(cleaned)
 
     if not new_records:
@@ -196,7 +218,7 @@ def record_recommendations(
 
 
 def _normalize_kline_bars(raw_bars: Any, after_date: str) -> list[dict[str, float | str]]:
-    """Filter and sort forward K-line bars strictly after after_date."""
+    """Normalize trading bars, including the signal day as the next session's reference."""
     if not isinstance(raw_bars, list):
         return []
     bars: list[dict[str, float | str]] = []
@@ -210,7 +232,7 @@ def _normalize_kline_bars(raw_bars: Any, after_date: str) -> list[dict[str, floa
             norm_d = _normalize_date(str(raw_d))
         except ValueError:
             continue
-        if norm_d <= after_date:
+        if norm_d < after_date:
             continue
         close = _safe_float(bar.get("close"), 0.0)
         if close <= 0:
@@ -220,61 +242,80 @@ def _normalize_kline_bars(raw_bars: Any, after_date: str) -> list[dict[str, floa
         bars.append(
             {
                 "date": norm_d,
+                "open": _safe_float(bar.get("open")),
                 "close": close,
                 "high": high if high > 0 else close,
                 "low": low if low > 0 else close,
+                "volume": _safe_float(bar.get("volume")) if bar.get("volume") is not None else None,
             }
         )
     bars.sort(key=lambda b: str(b["date"]))
     return bars
 
 
-def _evaluate_single_signal(
-    rec: dict[str, Any],
-    forward_bars: list[dict[str, float | str]],
-) -> dict[str, Any]:
-    """Compute forward returns and TP/SL hit outcome for one recorded signal."""
-    entry_price = _safe_float(rec.get("price"), 0.0)
-    take_profit = _safe_float(rec.get("take_profit"), 0.0)
-    stop_loss = _safe_float(rec.get("stop_loss"), 0.0)
-
-    out = dict(rec)
-    out["forward_bars"] = len(forward_bars)
-
-    if not forward_bars or entry_price <= 0:
-        out["status"] = "pending"
-        out["ret_1d"] = None
-        out["ret_3d"] = None
-        out["ret_5d"] = None
-        out["hit"] = "pending"
+def _evaluate_single_signal(rec, bars, events=(), next_session=None):
+    """Simulate the next-session opening entry and exits from T+1 onward."""
+    out = {**rec, "status": "pending", "hit": "pending", "forward_bars": 0,
+           "ret_1d": None, "ret_3d": None, "ret_5d": None, "entry_price": None}
+    if not rec.get("captured_at"):
+        return {**out, "status": "legacy", "hit": "none"}
+    if not rec.get("entry_confirmed"):
+        return {**out, "status": "observed", "hit": "none"}
+    if events is None:
         return out
+    date = rec["date"]
+    future = [bar for bar in bars if bar["date"] > date]
+    out["forward_bars"] = len(future)
+    if not future:
+        return out
+    first = future[0]
+    if next_session is not None and first["date"] != next_session(date):
+        return {**out, "status": "unfilled", "hit": "none"}
+    if any(event["share_change"] and date < event["ex_date"] <= future[-1]["date"] for event in events):
+        return {**out, "status": "unavailable", "hit": "none"}
+    stop = rec["stop_loss"]
+    target = rec["take_profit"]
+    previous = next((bar["close"] for bar in bars if bar["date"] == date), 0.0)
+    if previous <= 0 or first["open"] <= 0:
+        return out
+    def dividend_on(day):
+        return sum(event["cash_per_share"] for event in events if event["ex_date"] == day)
 
-    def _ret_at(idx: int) -> float | None:
-        if len(forward_bars) <= idx:
-            return None
-        c = float(forward_bars[idx]["close"])
-        return round((c - entry_price) / entry_price * 100.0, 2)
-
-    hit = "none"
-    for bar in forward_bars:
-        sl_hit = stop_loss > 0 and float(bar["low"]) <= stop_loss
-        tp_hit = take_profit > 0 and float(bar["high"]) >= take_profit
-        if sl_hit and tp_hit:
-            # Conservative convention when both levels are touched on the same bar
-            hit = "sl"
-            break
-        if sl_hit:
-            hit = "sl"
-            break
-        if tp_hit:
-            hit = "tp"
-            break
-
-    out["status"] = "evaluated"
-    out["ret_1d"] = _ret_at(0)
-    out["ret_3d"] = _ret_at(2)
-    out["ret_5d"] = _ret_at(4)
-    out["hit"] = hit
+    adjustment = dividend_on(first["date"])
+    lo, hi = (rec["buy_zone"] or [0, 0])
+    simulated_buy = first["open"] * (1 + strategy_backtest.SLIPPAGE)
+    if (
+        lo <= stop or not lo <= simulated_buy + adjustment <= hi
+        or strategy_backtest.blocked_fill(first, previous - adjustment, rec["code"], buy=True)
+    ):
+        return {**out, "status": "unfilled", "hit": "none"}
+    out.update(status="filled", hit="none", entry_price=round(simulated_buy, 4), entry_date=first["date"])
+    entry_cost = simulated_buy * (1 + strategy_backtest.COMMISSION_RATE)
+    proceeds = None
+    pending_stop = False
+    previous = first["close"]
+    for step, bar in enumerate(future[1:6], 1):
+        cash = sum(event["cash_per_share"] for event in events
+                   if first["date"] <= event["record_date"] and event["ex_date"] <= bar["date"])
+        reference = previous - dividend_on(bar["date"])
+        if proceeds is None and bar["volume"] != 0 and bar["open"] > 0:
+            fill, hit = strategy_backtest.risk_fill_price(
+                bar["open"], bar["high"], bar["low"], max(0.0, stop - adjustment - cash),
+                max(0.0, target - adjustment - cash),
+            )
+            locked = strategy_backtest.blocked_fill(bar, reference, rec["code"], buy=False)
+            if locked:
+                pending_stop |= hit == "sl"
+            elif pending_stop:
+                fill, hit = bar["open"], "sl"
+            if not locked and fill is not None:
+                proceeds = (fill * (1 - strategy_backtest.SLIPPAGE)
+                            * (1 - strategy_backtest.COMMISSION_RATE - strategy_backtest.STAMP_TAX_RATE) + cash)
+                out.update(hit=hit, exit_date=bar["date"], exit_price=round(fill, 4))
+        if step in (1, 3, 5):
+            mark = proceeds if proceeds is not None else bar["close"] + cash
+            out[f"ret_{step}d"] = round((mark / entry_cost - 1) * 100, 2)
+        previous = bar["close"]
     return out
 
 
@@ -282,6 +323,9 @@ def evaluate_history(
     fetch_kline_fn: Callable[[str], list[dict[str, Any]]],
     max_eval: int = 40,
     history_path: str | os.PathLike[str] | None = None,
+    *,
+    fetch_distributions=None,
+    next_session=None,
 ) -> dict[str, Any]:
     """Evaluate recorded signals against forward K-line bars and compute aggregate stats."""
     records = load_signals(history_path)
@@ -291,6 +335,10 @@ def evaluate_history(
         return {
             "total_records": total_records,
             "evaluated_count": 0,
+            "confirmed_count": 0,
+            "unfilled_count": 0,
+            "legacy_count": 0,
+            "signal_count": 0,
             "win_rate_3d": 0.0,
             "avg_ret_3d": 0.0,
             "win_rate_5d": 0.0,
@@ -301,22 +349,33 @@ def evaluate_history(
         }
 
     target_records = records[-int(max_eval) :]
-    kline_cache: dict[str, list[dict[str, Any]]] = {}
-    evaluated_items: list[dict[str, Any]] = []
+    since = {}
+    for record in target_records:
+        if record["captured_at"] and record["entry_confirmed"]:
+            since.setdefault(record["code"], record["date"])
 
+    def fetch(code):
+        try:
+            raw = fetch_kline_fn(code)
+        except Exception:
+            return code, ([], None)
+        try:
+            events = fetch_distributions(code, since[code]) if fetch_distributions and raw else []
+        except (OSError, ValueError, TypeError, KeyError):
+            events = None
+        return code, (raw, events)
+
+    results = {}
+    if since:
+        with ThreadPoolExecutor(max_workers=min(8, len(since))) as executor:
+            results = dict(executor.map(fetch, since))
+    evaluated_items = []
     for rec in target_records:
-        code = rec["code"]
-        if code not in kline_cache:
-            try:
-                raw = fetch_kline_fn(code)
-                kline_cache[code] = raw if isinstance(raw, list) else []
-            except Exception:
-                kline_cache[code] = []
+        raw, events = results.get(rec["code"], ([], None))
+        forward_bars = _normalize_kline_bars(raw, after_date=rec["date"])
+        evaluated_items.append(_evaluate_single_signal(rec, forward_bars, events, next_session))
 
-        forward_bars = _normalize_kline_bars(kline_cache[code], after_date=rec["date"])
-        evaluated_items.append(_evaluate_single_signal(rec, forward_bars))
-
-    evaluated_only = [item for item in evaluated_items if item["status"] == "evaluated"]
+    evaluated_only = [item for item in evaluated_items if item["status"] == "filled"]
     rets_3d = [item["ret_3d"] for item in evaluated_only if item["ret_3d"] is not None]
     rets_5d = [item["ret_5d"] for item in evaluated_only if item["ret_5d"] is not None]
 
@@ -331,6 +390,10 @@ def evaluate_history(
     return {
         "total_records": total_records,
         "evaluated_count": len(evaluated_only),
+        "signal_count": sum(bool(item["captured_at"]) for item in evaluated_items),
+        "confirmed_count": sum(item["entry_confirmed"] and bool(item["captured_at"]) for item in evaluated_items),
+        "unfilled_count": sum(item["status"] == "unfilled" for item in evaluated_items),
+        "legacy_count": sum(item["status"] == "legacy" for item in evaluated_items),
         "win_rate_3d": win_rate_3d,
         "avg_ret_3d": avg_ret_3d,
         "win_rate_5d": win_rate_5d,

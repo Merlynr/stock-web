@@ -112,14 +112,17 @@ class TestStrategies(unittest.TestCase):
 
     def test_volume_breakout_strategy(self) -> None:
         klines = [_make_bar(i, close=10.0, high=10.0, volume=1000.0) for i in range(25)]
-        # Breakout buy at bar 25
+        # Signal on bar 25, buy at the next opening.
         klines.append(_make_bar(25, close=12.0, high=12.0, volume=5000.0))
         klines.append(_make_bar(26, close=12.2, high=12.2, volume=1200.0))
         # Drop below MA10 at bar 27 to trigger sell
         klines.append(_make_bar(27, close=9.0, high=9.5, volume=1200.0))
+        klines.append(_make_bar(28, close=9.2, high=9.5, low=9.1, volume=1200.0))
         res = sb.run_backtest(klines, strategy_name="volume_breakout")
         self.assertEqual(res["strategy"], "volume_breakout")
         self.assertEqual(res["trades"], 1)
+        self.assertEqual(res["recent_trades"][0]["buy_date"], klines[26]["date"])
+        self.assertEqual(res["recent_trades"][0]["sell_date"], klines[28]["date"])
 
     def test_unknown_strategy_raises(self) -> None:
         with self.assertRaises(ValueError):

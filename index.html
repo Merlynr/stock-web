@@ -2558,9 +2558,10 @@ var YYZ_TAG_LIST = [
             function renderStatusBanner() {
                 var b = document.getElementById('dsStatusBanner');
                 if (!b) return;
-                if (refreshBannerMsg) {
+                var message = refreshBannerMsg || (latestDs && latestDs.message) || '';
+                if (message) {
                     b.style.display = 'block';
-                    b.textContent = refreshBannerMsg;
+                    b.textContent = message;
                 } else {
                     b.style.display = 'none';
                     b.textContent = '';
@@ -3030,19 +3031,28 @@ var YYZ_TAG_LIST = [
                     h += "<div class='empty-detail' style='padding:14px 8px;'>暂无实盘持仓记录，请在上方表单录入买入价与日期，或在「决策集 / 股票详情」一键录入</div>";
                 } else {
                     h += '<table style="width:100%;font-size:12px;"><thead><tr>' +
-                        '<th>股票</th><th>买入价/日期</th><th>现价/浮盈%</th><th>已持/止盈止损</th><th>移动/时间</th><th>操作</th>' +
+                        '<th>股票 / 可卖</th><th>原成本 / 日期</th><th>现价 / 税前含息收益</th><th>持有 / 当前目标价</th><th>风控状态</th><th>操作</th>' +
                         '</tr></thead><tbody>';
                     for (var i = 0; i < positionsList.length; i++) {
                         var p = positionsList[i];
                         var pc = (p.pnl_pct || 0) >= 0 ? '#ff5252' : '#00e676';
+                        var levels = p.adjusted_levels || p;
+                        var pending = p.corporate_action_status && p.corporate_action_status !== 'ready';
+                        var quoteStamp = p.quote_day ? (p.quote_day + ' ' + (p.quote_time || '').replace(/^(\d\d)(\d\d)$/, '$1:$2')) : '';
+                        var quoteNotes = {stale: '行情已过期 · 待核验', missing: '暂无有效报价 · 待核验', closed: '休市参考'};
+                        var quoteNote = quoteNotes[p.quote_status] || '';
+                        var quotePending = p.quote_status === 'stale' || p.quote_status === 'missing';
+                        var levelNote = p.dividend_per_share > 0 ? '<br>税前股息 ' + Number(p.dividend_per_share).toFixed(3) + ' 元/股，原止损 ' + p.stop_loss : '';
+                        var risk = (p.risk_status || []).join('、');
+                        var lastRisk = (p.last_confirmed_risk || []).join('、');
                         h += '<tr>' +
-                            '<td><a href="javascript:void(0)" style="color:#82b1ff;" onclick="jumpToStockPage(\'' + escapeHtml(p.code) + '\')">' + escapeHtml(p.name) + '</a><br><span style="color:#888;font-size:11px;">' + escapeHtml(p.code) + ' (' + p.shares + '股)</span></td>' +
+                            '<td><a href="javascript:void(0)" style="color:#82b1ff;" onclick="jumpToStockPage(\'' + escapeHtml(p.code) + '\')">' + escapeHtml(p.name) + '</a><br><span style="color:#b0bec5;font-size:11px;">' + escapeHtml(p.code) + ' · 总 ' + p.shares + ' / 可卖 ' + (p.sellable_shares ?? '—') + ' 股' + (p.locked_shares ? '<br>锁定 ' + p.locked_shares + ' 股 · ' + escapeHtml(p.next_sell_date || '') + ' 可卖' : '') + '</span></td>' +
                             '<td>' + p.buy_price + '<br><span style="color:#888;font-size:11px;">' + escapeHtml(p.buy_date) + '</span></td>' +
-                            '<td>' + (p.current_price || '-') + '<br><span style="color:' + pc + ';font-weight:bold;">' + (p.pnl_pct >= 0 ? '+' : '') + (p.pnl_pct || 0) + '%</span></td>' +
-                            '<td style="font-size:11px;">持 ' + (p.held_days || 0) + '天<br><span style="color:#ff5252;">盈1:' + p.tp1 + ' 盈2:' + p.tp2 + '</span> <span style="color:#00e676;">损:' + p.stop_loss + '</span></td>' +
-                            '<td style="font-size:11px;">回撤 ' + p.trailing_pct + '%<br>' + p.time_stop_days + '日止损</td>' +
+                            '<td>' + (p.current_price || '-') + '<br><span style="color:' + pc + ';font-weight:bold;">' + (!p.current_price || pending || quotePending ? '待核验' : (p.pnl_pct >= 0 ? '+' : '') + p.pnl_pct + '%') + '</span><br><span style="font-size:11px;color:#aaa;">' + escapeHtml(quoteStamp) + '</span></td>' +
+                            '<td style="font-size:11px;">持 ' + (p.held_days || 0) + ' 个交易日<br>' + (pending ? '目标价待核验' : '<span style="color:#ff5252;">盈1:' + levels.tp1 + ' 盈2:' + levels.tp2 + '</span> <span style="color:#00e676;">损:' + levels.stop_loss + '</span>' + levelNote) + '</td>' +
+                            '<td style="font-size:11px;">' + (quoteNote ? '<span style="color:#ffb74d;">' + quoteNote + '</span>' + (lastRisk ? '<br>上次确认：' + escapeHtml(lastRisk) : '') : (pending ? (p.corporate_action_status === 'share_change' ? '送转股本变动待核对' : '公司行动数据待核验') : escapeHtml(risk || '暂无触线'))) + '<br>回撤 ' + p.trailing_pct + '% · ' + p.time_stop_days + ' 个交易日止损</td>' +
                             '<td><a href="javascript:void(0)" style="color:#ffd740;font-size:11px;margin-right:6px;" class="pos-edit" data-idx="' + i + '">修改</a>' +
-                            '<a href="javascript:void(0)" style="color:#ff8a80;font-size:11px;" class="pos-del" data-code="' + escapeHtml(p.code) + '" data-name="' + escapeHtml(p.name) + '" data-price="' + (p.current_price || '') + '">平仓</a></td>' +
+                            '<a href="javascript:void(0)" style="color:#ff8a80;font-size:11px;" class="pos-del" data-code="' + escapeHtml(p.code) + '" data-name="' + escapeHtml(p.name) + '" data-price="' + (!quoteNote ? (p.current_price || '') : '') + '">平仓</a></td>' +
                         '</tr>';
                     }
                     h += '</tbody></table>';
@@ -3121,7 +3131,7 @@ var YYZ_TAG_LIST = [
                 }
             }
 
-            function fetchPositions() {
+            function fetchPositions(afterLoad) {
                 $.ajax({
                     type: "get", url: PROXY_BASE + "/api/positions", dataType: "json", timeout: 10000,
                     success: function(res) {
@@ -3129,6 +3139,15 @@ var YYZ_TAG_LIST = [
                         positionsList = (res && res.list) ? res.list : [];
                         positionsReviews = (res && res.reviews) ? res.reviews : [];
                         if (leftMode === "positions") renderPositions();
+                        if (typeof afterLoad === "function") afterLoad();
+                    },
+                    error: function() {
+                        if (token !== sourceToken || leftMode !== "positions") return;
+                        positionsList = positionsList.map(function(p) {
+                            return Object.assign({}, p, {quote_status: p.current_price ? "stale" : "missing"});
+                        });
+                        if (positionsList.length) renderPositions();
+                        else document.getElementById("monPoolBody").textContent = "持仓行情暂不可用";
                     }
                 });
             }
@@ -3168,12 +3187,18 @@ var YYZ_TAG_LIST = [
                     var it = list[i];
                     var c = it.pct >= 0 ? '#ff5252' : '#00e676';
                     var isWl = (it.sources || []).indexOf("自选") >= 0;
+                    var posQuotePending = it.pos_quote_status === "stale" || it.pos_quote_status === "missing";
                     var line1 = "";
                     var line2Parts = [];
                     if (it.pos_buy_price) {
                         line1 = '<span style="color:#82b1ff;">仓本:' + Number(it.pos_buy_price).toFixed(2) + '</span>';
-                        if (it.pos_tp1) line2Parts.push('<span style="color:#ff5252;">盈1:' + Number(it.pos_tp1).toFixed(2) + '</span>');
-                        if (it.pos_stop_loss) line2Parts.push('<span style="color:#00e676;">损:' + Number(it.pos_stop_loss).toFixed(2) + '</span>');
+                        if (it.pos_corporate_status && it.pos_corporate_status !== 'ready') {
+                            line2Parts.push('<span style="color:#ffb74d;">目标待核验</span>');
+                        } else {
+                            if (it.pos_tp1) line2Parts.push('<span style="color:#ff5252;">盈1:' + Number(it.pos_tp1).toFixed(3) + '</span>');
+                            if (it.pos_stop_loss) line2Parts.push('<span style="color:#00e676;">损:' + Number(it.pos_stop_loss).toFixed(3) + '</span>');
+                            if (it.pos_dividend_per_share > 0) line2Parts.push('<span style="color:#aaa;">含息调整</span>');
+                        }
                     } else {
                         if (it.buy_low || it.buy_high) {
                             var bStr = (it.buy_low ? Number(it.buy_low).toFixed(2) : '-') + '~' + (it.buy_high ? Number(it.buy_high).toFixed(2) : '-');
@@ -3196,7 +3221,7 @@ var YYZ_TAG_LIST = [
                         '<td>' + escapeHtml(it.code) + '</td>' +
                         '<td><a href="javascript:void(0)" style="color:#82b1ff;" onclick="jumpToStockPage(\'' + escapeHtml(it.code) + '\')">' + escapeHtml(it.name) + '</a></td>' +
                         '<td style="color:#ffd740;font-size:11px;">' + escapeHtml((it.sources || []).join('+')) + '</td>' +
-                        '<td>' + (it.price || '-') + '</td>' +
+                        '<td>' + (it.price || '-') + (posQuotePending ? '<br><span style="color:#ffb74d;font-size:11px;">行情待核验</span>' : '') + '</td>' +
                         '<td style="color:' + c + ';">' + (it.pct >= 0 ? '+' : '') + Number(it.pct || 0).toFixed(2) + '%</td>' +
                         '<td>' + Number(it.vol_ratio || 0).toFixed(2) + '</td>' +
                         '<td>' + Number(it.turnover || 0).toFixed(2) + '%</td>' +
@@ -3269,7 +3294,7 @@ var YYZ_TAG_LIST = [
                     body.innerHTML = "<div class='empty-detail'>暂无异动告警记录（系统在盘中自动检测：急拉点火、温和吸筹、冲高回落、涨停炸板）</div>";
                     return;
                 }
-                var topKey = alerts[0].code + ":" + alerts[0].kind + ":" + alerts[0].time;
+                var topKey = alerts[0].alert_id || (alerts[0].code + ":" + alerts[0].kind + ":" + alerts[0].time);
                 if (__lastAlertKey && topKey !== __lastAlertKey && window.Notification && Notification.permission === "granted") {
                     try {
                         new Notification("游资异动：" + alerts[0].name + " " + alerts[0].signal, {
@@ -3280,10 +3305,18 @@ var YYZ_TAG_LIST = [
                 __lastAlertKey = topKey;
 
                 var h = "";
+                var channelNames = {email: '邮件', tg: 'Telegram'};
+                var deliveryLabels = {pending: '待发送', sending: '发送中', retrying: '待补发', sent: '已发送', failed: '发送失败', cancelled: '配置已变更'};
                 for (var i = 0; i < alerts.length; i++) {
                     var al = alerts[i];
                     var isRisk = al.direction === "出货/风险";
                     var cls = isRisk ? "bear" : "bull";
+                    var delivery = al.delivery || {};
+                    var deliveryText = Object.keys(channelNames).filter(function(channel) {
+                        return delivery[channel] && deliveryLabels[delivery[channel].status];
+                    }).map(function(channel) {
+                        return channelNames[channel] + ' ' + deliveryLabels[delivery[channel].status];
+                    }).join(' · ');
                     h += '<div class="news-item ' + (!isRisk ? 'imp' : '') + '">' +
                         '<div class="news-meta">' +
                             '<span style="color:#ffd740;">' + escapeHtml(al.time) + '</span>' +
@@ -3294,6 +3327,7 @@ var YYZ_TAG_LIST = [
                             escapeHtml(al.name) + ' (' + escapeHtml(al.code) + ')</a> ' +
                             '<span style="color:#e0e0e0;">' + escapeHtml(al.detail) + '</span>' +
                         '</div>' +
+                        (deliveryText ? '<div style="color:#b0bec5;font-size:11px;margin-top:4px;">' + escapeHtml(deliveryText) + '</div>' : '') +
                     '</div>';
                 }
                 body.innerHTML = h;
@@ -3365,19 +3399,7 @@ var YYZ_TAG_LIST = [
                 document.getElementById("btnModePool").className = "sec-btn";
                 document.getElementById("poolControls").style.display = "none";
                 document.getElementById("posFormBox").style.display = "block";
-                $.ajax({
-                    type: "get", url: PROXY_BASE + "/api/positions", dataType: "json", timeout: 10000,
-                    success: function(res) {
-                        if (token !== sourceToken) return;
-                        positionsList = (res && res.list) ? res.list : [];
-                        positionsReviews = (res && res.reviews) ? res.reviews : [];
-                        if (leftMode === "positions") renderPositions();
-                        if (typeof afterLoad === "function") afterLoad();
-                    },
-                    error: function() {
-                        if (typeof afterLoad === "function") afterLoad();
-                    }
-                });
+                fetchPositions(afterLoad);
             }
 
             document.getElementById("btnModePool").onclick = function() {
@@ -3557,7 +3579,7 @@ var YYZ_TAG_LIST = [
         // ==================== 今日推荐（多因子评分 + 防陷阱 + 策略匹配） ====================
         function loadRecommendationsTab(wrap, token) {
             var requestPending = false;
-            var refreshInterval = 30 * 60 * 1000;
+            var refreshInterval = 180 * 1000;
             var state = {
                 data: null,
                 selectedCode: "",
@@ -3573,6 +3595,7 @@ var YYZ_TAG_LIST = [
                     return;
                 }
                 var m = data.market || {};
+                var breadth = m.breadth || {};
                 var sectors = data.top_sectors || [];
                 var missingSectors = (data.unavailable_sectors || []).map(function(type) {
                     return type === "industry" ? "行业" : "概念";
@@ -3647,12 +3670,14 @@ var YYZ_TAG_LIST = [
                                 '<span style="color:#b0bec5;font-size:12px;">' + escapeHtml(m.advice || '') + '</span>' +
                             '</div>' +
                             '<div style="display:flex;align-items:center;gap:6px;">' +
-                                '<span style="color:#757575;font-size:11px;margin-right:4px;">更新: ' + escapeHtml(data.updated_at || '') + ' | 候选 ' + (data.scored_count || 0) + '/' + (data.pool_size || 0) + '</span>' +
+                                '<span style="color:#b0bec5;font-size:11px;margin-right:4px;">快照 ' + escapeHtml((data.date || '') + ' ' + (data.updated_at || '')) + ' | 候选 ' + (data.scored_count || 0) + '/' + (data.pool_size || 0) + '</span>' +
                                 '<button id="btnRecSignalStats" style="padding:2px 10px;cursor:pointer;background:#1b2631;color:#ffd740;border:1px solid #ffd740;font-size:11px;">历史胜率复盘</button>' +
                                 '<button id="btnRecRefresh" style="padding:2px 10px;cursor:pointer;background:#1a237e;color:#fff;border:1px solid #3949ab;font-size:11px;">刷新</button>' +
                             '</div>' +
                         '</div>' +
                         '<div id="recRefreshStatus" role="status" hidden style="margin-top:6px;color:#ffb74d;"></div>' +
+                        (data.entry_data_issue || data.message ? '<div role="status" style="margin-top:6px;color:#ffb74d;">' + escapeHtml(data.message || data.entry_data_issue) + '</div>' : '') +
+                        (breadth.as_of ? '<div style="margin-top:6px;color:#b0bec5;">A 股 ' + breadth.up + ' 涨 / ' + breadth.down + ' 跌 · ' + escapeHtml(sectorSnapshotTime(breadth.as_of)) + (breadth.stale ? ' · 旧快照' : '') + '</div>' : '') +
                         (missingSectors.length ? '<div role="status" style="margin-top:6px;color:#ffb74d;">' +
                             escapeHtml(missingSectors.join("、")) + '板块数据暂不可用，当前评分仅使用已取得的数据。</div>' : '') +
                         (staleSectorNotes.length ? '<div role="status" style="margin-top:6px;color:#ffb74d;">' +
@@ -3695,8 +3720,8 @@ var YYZ_TAG_LIST = [
                             ? ('<span style="color:' + (it.lhb.net_buy_yi >= 0 ? '#ff5252' : '#00e676') + ';">' + (it.lhb.net_buy_yi >= 0 ? '+' : '') + it.lhb.net_buy_yi + '亿</span>')
                             : '<span style="color:#616161;">无近期榜</span>';
                         var bs = it.best_strategy;
-                        var stratStr = bs
-                            ? ('<div>' + escapeHtml(bs.label || bs.strategy) + '</div><div style="font-size:11px;color:#b0bec5;">胜率' + bs.win_rate + '% / 收益' + (bs.total_return >= 0 ? '+' : '') + bs.total_return + '%</div>')
+                    var stratStr = bs
+                            ? ('<div>' + escapeHtml(bs.label || bs.strategy) + '</div><div style="font-size:11px;color:#b0bec5;">' + (bs.sample === 'out_of_sample' ? '样本外 ' : '') + '胜率' + bs.win_rate + '% / 收益' + (bs.total_return >= 0 ? '+' : '') + bs.total_return + '%</div>')
                             : '<span style="color:#616161;">数据不足</span>';
                         var tp = it.trade_plan || {};
                         var bz = tp.buy_zone || [];
@@ -3705,7 +3730,7 @@ var YYZ_TAG_LIST = [
                         var slStr = tp.stop_loss > 0 ? Number(tp.stop_loss).toFixed(2) : "-";
                         var buyStatusColor = tp.can_buy ? "#69f0ae" : "#ff8a80";
                         var tradeColStr =
-                            '<div style="font-size:11px;color:' + buyStatusColor + ';font-weight:bold;">' + escapeHtml(tp.buy_status || "-") + '</div>' +
+                                '<div style="font-size:11px;color:' + buyStatusColor + ';font-weight:bold;" title="' + escapeHtml(tp.entry_reason || '') + '">' + escapeHtml(tp.buy_status || "-") + '</div>' +
                             '<div style="font-size:10px;color:#cfd8dc;">吸:' + bzStr + '</div>' +
                             '<div style="font-size:10px;"><span style="color:#ff5252;">盈:' + tpStr + '</span> <span style="color:#00e676;">损:' + slStr + '</span></div>';
                         var riskStr = (it.risk_tags || []).map(function(r) {
@@ -3786,7 +3811,7 @@ var YYZ_TAG_LIST = [
                             '<div>胜率：<b>' + bs.win_rate + '%</b> | 夏普：' + bs.sharpe + '</div>' +
                             '<div>最大回撤：<span style="color:#00e676;">-' + bs.max_drawdown + '%</span></div>' +
                            '</div>')
-                        : '<div style="color:#757575;font-size:11px;">K线不足20根，暂无回测数据</div>';
+                        : '<div style="color:#aaa;font-size:11px;">暂无足够日线用于样本外验证</div>';
 
                     var tp = selItem.trade_plan || {};
                     var tpZone = (tp.buy_zone && tp.buy_zone.length === 2 && tp.buy_zone[1] > 0)
@@ -3811,6 +3836,8 @@ var YYZ_TAG_LIST = [
                                     escapeHtml(tp.buy_status || "-") +
                                 '</span>' +
                             '</div>' +
+                            '<div style="font-size:11px;color:#b0bec5;margin-bottom:6px;">' + escapeHtml(tp.entry_reason || '') +
+                                ' · 报价 ' + escapeHtml((selItem.quote.quote_day || '—') + ' ' + (selItem.quote.quote_time || '').replace(/^(\d\d)(\d\d)$/, '$1:$2')) + '</div>' +
                             '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;font-size:11px;margin-bottom:6px;">' +
                                 '<div style="padding:4px 6px;background:#111;border:1px solid #222;"><div style="color:#9e9e9e;">参考低吸区间</div><div style="color:#ffd740;font-weight:bold;">' + tpZone + '</div></div>' +
                                 '<div style="padding:4px 6px;background:#111;border:1px solid #222;"><div style="color:#9e9e9e;">目标止盈位</div><div style="color:#ff5252;font-weight:bold;">' + tpProfit + '</div></div>' +
@@ -3941,7 +3968,7 @@ var YYZ_TAG_LIST = [
 
                 // Bind events
                 var btnRef = document.getElementById("btnRecRefresh");
-                if (btnRef) btnRef.onclick = fetchRecs;
+                if (btnRef) btnRef.onclick = function() { fetchRecs(true); };
                 var btnSigStats = document.getElementById("btnRecSignalStats");
                 var sigDrawer = document.getElementById("recSignalStatsDrawer");
                 if (btnSigStats && sigDrawer) {
@@ -3967,14 +3994,15 @@ var YYZ_TAG_LIST = [
                                     var r3 = r.ret_3d != null ? ((r.ret_3d >= 0 ? '+' : '') + r.ret_3d + '%') : '-';
                                     var r5 = r.ret_5d != null ? ((r.ret_5d >= 0 ? '+' : '') + r.ret_5d + '%') : '-';
                                     var hitCol = r.hit === 'tp' ? '#ff5252' : (r.hit === 'sl' ? '#00e676' : '#9e9e9e');
-                                    var hitLbl = r.hit === 'tp' ? '止盈命中' : (r.hit === 'sl' ? '止损触发' : (r.hit === 'pending' ? '待验证' : '持有中'));
+                                    var labels = {legacy: '旧记录', observed: '仅观察', unfilled: '模拟未成交', unavailable: '数据不足', pending: '待验证', filled: '模拟持有'};
+                                    var hitLbl = r.hit === 'tp' ? '模拟止盈' : (r.hit === 'sl' ? '模拟止损' : (labels[r.status] || '—'));
                                     return '<tr><td>' + escapeHtml(r.date) + '</td><td>' + escapeHtml(r.name) + '(' + escapeHtml(r.code) + ')</td>' +
-                                        '<td>' + Number(r.price || 0).toFixed(2) + '</td><td>' + (r.score || 0) + '</td>' +
+                                        '<td>' + (r.entry_price != null ? Number(r.entry_price).toFixed(3) : '—') + '</td><td>' + (r.score || 0) + '</td>' +
                                         '<td>' + r3 + '</td><td>' + r5 + '</td><td style="color:' + hitCol + ';">' + hitLbl + '</td></tr>';
                                 }).join("") : '<tr><td colspan="7" style="color:#757575;">暂无历史信号记录</td></tr>';
                                 sigDrawer.innerHTML =
                                     '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:8px;">' +
-                                        '<div style="color:#ffd740;font-weight:bold;">历史推荐信号胜率复盘（累计 ' + (st.total_records || 0) + ' 条 | 已评估 ' + (st.evaluated_count || 0) + ' 条）</div>' +
+                                        '<div style="color:#ffd740;font-weight:bold;">近次复盘 · 信号 ' + (st.signal_count || 0) + ' · 确认 ' + (st.confirmed_count || 0) + ' · 模拟成交 ' + (st.evaluated_count || 0) + ' · 未成交 ' + (st.unfilled_count || 0) + ' · 旧记录 ' + (st.legacy_count || 0) + '</div>' +
                                         '<div style="color:#cfd8dc;">' +
                                             '3日胜率: <b style="color:#ff5252;">' + (st.win_rate_3d || 0) + '%</b> (均收 ' + (st.avg_ret_3d >= 0 ? '+' : '') + (st.avg_ret_3d || 0) + '%) | ' +
                                             '5日胜率: <b style="color:#ff5252;">' + (st.win_rate_5d || 0) + '%</b> (均收 ' + (st.avg_ret_5d >= 0 ? '+' : '') + (st.avg_ret_5d || 0) + '%) | ' +
@@ -3982,7 +4010,7 @@ var YYZ_TAG_LIST = [
                                         '</div>' +
                                     '</div>' +
                                     '<div style="max-height:180px;overflow:auto;"><table style="width:100%;font-size:11px;">' +
-                                        '<thead><tr><th>日期</th><th>标的</th><th>推荐价</th><th>评分</th><th>3日收益</th><th>5日收益</th><th>状态</th></tr></thead>' +
+                                        '<thead><tr><th>信号日</th><th>标的</th><th>模拟买价</th><th>评分</th><th>3日收益</th><th>5日收益</th><th>状态</th></tr></thead>' +
                                         '<tbody>' + rRows + '</tbody></table></div>';
                             },
                             error: function() {
@@ -4067,7 +4095,12 @@ var YYZ_TAG_LIST = [
                 }
             }
 
-            function fetchRecs() {
+            function statusKey(data) {
+                return JSON.stringify([data.generated_ts, data.status, data.entry_data_issue,
+                    (data.list || []).map(function(item) { return (item.trade_plan || {}).buy_status; })]);
+            }
+
+            function fetchRecs(force) {
                 if (token !== sourceToken || requestPending) return;
                 clearTimeout(recommendationsTimer);
                 requestPending = true;
@@ -4078,7 +4111,7 @@ var YYZ_TAG_LIST = [
                 }
                 $.ajax({
                     type: "get",
-                    url: PROXY_BASE + "/api/recommendations?date=" + encodeURIComponent(tt),
+                    url: PROXY_BASE + "/api/recommendations?date=" + encodeURIComponent(tt) + (force === true ? "&force=1" : ""),
                     dataType: "json",
                     timeout: 15000,
                     success: function(data) {
@@ -4095,7 +4128,7 @@ var YYZ_TAG_LIST = [
                                 return;
                             }
                         }
-                        if (!state.data || state.data.generated_ts !== data.generated_ts) {
+                        if (!state.data || statusKey(state.data) !== statusKey(data)) {
                             state.data = data;
                             renderAll();
                         }
@@ -4103,6 +4136,7 @@ var YYZ_TAG_LIST = [
                             showRefreshStatus(refreshMessage + " 当前显示上次结果。");
                             return;
                         }
+                        if (data.historical) return;
                         showRefreshStatus("");
                         refreshInterval = (Number(data.cache_ttl) || 1800) * 1000;
                         var remaining = Number(data.generated_ts) * 1000 + refreshInterval - Date.now();
@@ -4117,7 +4151,16 @@ var YYZ_TAG_LIST = [
                         var message = status === "timeout" ? "推荐计算超时" :
                             error || (xhr.status ? "请求失败（HTTP " + xhr.status + "）" : "无法连接本地服务");
                         if (state.data) {
-                            showRefreshStatus("推荐更新失败，正在显示上次结果。" + message);
+                            state.data.entry_data_issue = "推荐更新失败，当前结果仅供观察。" + message;
+                            (state.data.list || []).forEach(function(item) {
+                                var plan = item.trade_plan || {};
+                                if (plan.can_buy) {
+                                    plan.can_buy = false;
+                                    plan.buy_status = item.action = "仅观察";
+                                    plan.entry_reason = "报价待重新核验";
+                                }
+                            });
+                            renderAll();
                             return;
                         }
                         wrap.innerHTML = "<div class='empty-detail'>加载今日推荐失败：" +

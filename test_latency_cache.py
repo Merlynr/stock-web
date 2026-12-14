@@ -63,7 +63,7 @@ class TestLatencyCache(unittest.TestCase):
     def test_old_recommendations_survive_failure_and_retry_updates_the_snapshot(self) -> None:
         directory = self.context.enter_context(tempfile.TemporaryDirectory())
         path = Path(directory) / "recommendation_snapshot.json"
-        date = "2026-12-11"
+        date = recommender.datetime.now(recommender._CST).date().isoformat()
         old = {"date": date, "list": [{"code": "600519"}],
                "generated_ts": time.time() - recommender.RECS_CACHE_TTL - 1}
         latest = {**old, "generated_ts": time.time(), "list": [{"code": "000001"}]}
