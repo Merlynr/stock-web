@@ -8,6 +8,7 @@ import time
 import tkinter as tk
 import webbrowser
 import winsound
+from sounds import chime
 from collections import OrderedDict
 from datetime import datetime
 from tkinter import messagebox
@@ -229,6 +230,7 @@ class Client(Preferences, Pet):
             self.stroked = True
             self.life.record("pet")
             self.activity.play("heart", time.monotonic(), 1.8)
+            self.save()
 
     def press(self, e):
         self.skip = False
@@ -273,10 +275,10 @@ class Client(Preferences, Pet):
         elif self.press_kind != self.hit() or self.stroked:
             return
         elif self.skip and self.press_kind == "pet":
-            if self.center:
-                self.close("center")
-            else:
-                self.open_center()
+            if not self.snooze:
+                self.life.record("pet")
+                self.activity.play("heart", time.monotonic(), 1.8)
+                self.save()
         elif self.press_kind == "tip" and self.press_target is self.target:
             if self.target and "news_id" in self.target:
                 self.buddy.open(4, self.target["news_id"])
@@ -314,7 +316,10 @@ class Client(Preferences, Pet):
             ("陪伴日记", self.open_diary),
             ("显示小满" if self.hidden else "隐藏到托盘", self.toggle_hidden),
             ("连接设置", self.configure),
-            ("数字分身与资讯", self.buddy.open),
+            ("资讯阅读", lambda: self.buddy.open(4)),
+            ("异动记录", lambda: self.open_messages("异动")),
+            ("建仓候选", lambda: self.open_messages("推荐")),
+            ("行为感知与网站分类", self.buddy.open),
             ("暂停行为感知" if self.cfg["sense"] else "开启行为感知", self.buddy.switch),
             ("唤醒" if self.snooze else "休眠（仍接收重要消息）", self.sleep),
             ("开启声音" if not self.cfg["sound"] else "静音", lambda: self.toggle("sound")),
@@ -562,6 +567,9 @@ class Client(Preferences, Pet):
         if kind in self.busy:
             return
         self.busy.add(kind)
+        if not hasattr(self, "request_started"):
+            self.request_started = {}
+        self.request_started[kind] = time.monotonic()
         if kind == "scan":
             self.activity.scan_until = time.monotonic() + 1.5
         gen = self.generation
@@ -598,11 +606,18 @@ class Client(Preferences, Pet):
         except (OSError, ValueError, TypeError, KeyError, AttributeError, tk.TclError):
             self.buddy.sample_error = True
         try:
+            if any(now - start > 45 for start in getattr(self, "request_started", {}).values()):
+                self.generation += 1
+                self.busy.clear()
+                self.request_started.clear()
+                self.error = "连接超时，正在自动重连"
+                self.next_poll = 0
             while not self.jobs.empty():
                 gen, kind, data, msg = self.jobs.get_nowait()
                 if gen != self.generation:
                     continue
                 self.busy.discard(kind)
+                getattr(self, "request_started", {}).pop(kind, None)
                 self.receive(kind, data, msg)
             if time.monotonic() >= self.next_poll:
                 self.launch("state")
@@ -729,7 +744,7 @@ class Client(Preferences, Pet):
         elif not self.snooze and not self.risk_until and not self.silent():
             if priority and recent & {"pos_tp1", "pos_tp2", "price_tp"}:
                 self.activity.play("coins", now, 2)
-            elif self.cfg["ordinary_alerts"] and self.ordinary_allowed() and "dataset_admitted" in recent:
+            elif self.cfg["entry_alerts"] and self.ordinary_allowed() and "dataset_admitted" in recent:
                 self.activity.play("flag", now, 3)
         moved = cursor is not None and cursor != self.store.cursor
         if moved:
@@ -743,13 +758,13 @@ class Client(Preferences, Pet):
     def notify_alerts(self, fresh):
         if self.silent():
             return
-        choices = notification_candidates(fresh, self.cfg["ordinary_alerts"] and self.ordinary_allowed())
+        choices = notification_candidates(fresh, self.cfg["ordinary_alerts"] and self.ordinary_allowed(), self.cfg["entry_alerts"])
         if not choices:
             return
         tips = [a for a in choices if category(a) not in self.cfg["muted_tip"]]
         played = bool(tips and self.alert_tip(tips[0]))
         if self.cfg["sound"] and any(category(a) not in self.cfg["muted_sound"] for a in choices):
-            winsound.MessageBeep()
+            chime(self.store.path.parent)
             played = True
         if played and not urgent(choices[0]):
             self.next_ordinary = time.monotonic() + 90
@@ -902,6 +917,11 @@ class Client(Preferences, Pet):
             b = button(nav, name, lambda n=name: self.change_page(n))
             b.pack(side="left", padx=2, expand=True, fill="x")
             self.tabs[name] = b
+        shortcuts = bar(w)
+        for title, command in (("资讯阅读", lambda: self.buddy.open(4)),
+                               ("异动记录", lambda: self.open_messages("异动")),
+                               ("建仓候选", lambda: self.open_messages("推荐"))):
+            button(shortcuts, title, command).pack(side="left", padx=4)
         self.filters = bar(w)
         self.category = tk.StringVar(w, "全部")
         start_filter = "待确认" if self.store.pending() else "未读" if any(not a["read"] for a in self.store.rows) else "近30天"
@@ -936,6 +956,12 @@ class Client(Preferences, Pet):
         self.listbox.bind("<ButtonRelease-1>", self.select)
         self.listbox.bind("<Return>", self.select)
         self.render()
+
+    def open_messages(self, group):
+        self.open_center()
+        self.category.set(group)
+        self.period.set("近30天")
+        self.change_page("消息")
 
     def change_page(self, page):
         self.page = page
@@ -1195,7 +1221,7 @@ def main():
     except Exception:
         messagebox.showerror(
             "小满",
-            "无法读取或保存 Xiaoman.json。请使用可写目录及原 Windows 账户。\n若需重置，请先备份并移走原配置文件。",
+            "无法读取或保存用户目录中的 Xiaoman.json。请使用原 Windows 账户并检查目录权限。\n若需重置，请先备份并移走原配置文件。",
         )
         root.destroy()
         return

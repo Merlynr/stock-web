@@ -18,6 +18,8 @@ class Life:
         self.days = data.setdefault("days", {})
         self.today = None
         self.visit(date.today())
+        self.data.setdefault("xp", sum(min(180, row.get("minutes", 0)) + min(3, row.get("pets", 0)) * 2
+                                       for row in self.days.values()))
 
     def visit(self, day):
         self.today = str(day)
@@ -30,6 +32,10 @@ class Life:
         self.row = self.days[self.today]
 
     def record(self, event):
+        if event == "minute" and self.row["minutes"] < 180:
+            self.data["xp"] = self.data.get("xp", 0) + 1
+        elif event == "pet" and self.row["pets"] < 3:
+            self.data["xp"] = self.data.get("xp", 0) + 2
         if event == "pet":
             self.row["pets"] += 1
         elif event == "minute":
@@ -42,7 +48,7 @@ class Life:
     def describe(self, mode):
         visits = self.data["visits"]
         affinity = min(
-            100, sum(min(3, row["pets"]) + min(3, row["minutes"] // 30) + 1 for row in self.days.values())
+            100, sum(min(3, row["pets"]) + min(3, row["minutes"] // 10) + 1 for row in self.days.values())
         )
         stage = "小牛" if visits < 7 else "青年牛" if visits < 30 else "成熟牛"
         mood = {
@@ -63,7 +69,7 @@ class Life:
             )
             if self.data.get(key, 0) >= n
         ]
-        return f"陪伴 {visits} 天   ·   {stage}   ·   {mood}   ·   亲密度 {affinity}/100", "、".join(
+        return f"Lv.{1 + self.data['xp'] // 60} · 经验 {self.data['xp'] % 60}/60 · 陪伴 {visits} 天   ·   {stage}   ·   {mood}   ·   亲密度 {affinity}/100", "、".join(
             awards
         ) or "完成首次复盘即可解锁成就"
 

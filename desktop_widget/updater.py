@@ -19,7 +19,7 @@ from urllib import error, parse, request
 
 from pet_data import NoRedirect
 
-VERSION = "2.1.5"
+VERSION = "2.1.6"
 RELEASES = "https://github.com/Merlynr/stock-web/releases"
 ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 PUBLIC = "79e5c6528127e6c17e42e67b10a9bdec44d42c212ab38027e316c89f8f8570ec"
@@ -202,7 +202,8 @@ def stage(meta, body):
 
 def swap(work):
     target = work.parent / EXE
-    cfg = target.with_suffix(".json")
+    from pet_data import data_path
+    cfg = data_path() if data_path().exists() else target.with_suffix(".json")
     backup = work / "previous"
     meta = json.loads((work / "manifest").read_text(encoding="utf8"))
     candidate = work / "candidate"

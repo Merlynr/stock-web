@@ -79,7 +79,7 @@ class Replay(unittest.TestCase):
         self.assertEqual(mood.update("a", [], [dict(price=10, pct=-2)], []), "idle")
         self.assertEqual(mood.update("a", [], [dict(price=10, pct=-4)], []), "idle")
         self.assertEqual(mood.update("b", [], [dict(price=10, pct=-4)], []), "watch")
-        self.assertEqual([pd.retry_delay(i, 30) for i in (1, 3, 8)], [60, 240, 900])
+        self.assertEqual([pd.retry_delay(i, 30) for i in (1, 3, 8)], [30, 60, 60])
         for e, hint in [
             (TimeoutError(), "超时"),
             (ssl.SSLCertVerificationError(), "证书"),

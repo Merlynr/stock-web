@@ -1,15 +1,18 @@
 """Settings, tray and diary. All widget operations run on Tk's main loop."""
 
+import os
+import shutil
 import time
 import webbrowser
 import tkinter as tk
 import winsound
 from datetime import date
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from buddy import FONT, GREEN, PAPER, button, text
 from companion import LABELS
-from life import OUTFITS
+from life import OUTFITS, Life
+from sounds import chime
 from pet_data import DEFAULT, Mood
 from shell_ui import fullscreen, startup
 from updater import VERSION
@@ -105,7 +108,7 @@ class Preferences:
         if "资讯" not in self.cfg["muted_tip"]:
             played = self.bubble("小满读报 · " + new["source"], new["title"], {"news_id": new["id"]})
         if self.cfg["sound"] and "资讯" not in self.cfg["muted_sound"]:
-            winsound.MessageBeep()
+            chime(self.store.path.parent)
             played = True
         if played:
             self.next_ordinary = time.monotonic() + 90
@@ -147,8 +150,7 @@ class Preferences:
             if now >= self.next_minute:
                 self.next_minute = now + 60
                 self.life.record("minute")
-                if self.life.row["minutes"] % 10 == 0:
-                    self.save()
+                self.save()
             if (
                 date.today().strftime("%m-%d") == "05-20"
                 and not self.life.row.get("birthday")
@@ -170,6 +172,7 @@ class Preferences:
         top = tk.StringVar(w)
         awards = tk.StringVar(w)
         text(w, "小满的成长手帐   ·   5 月 20 日生日", True)
+        text(w, "计划打卡仅记录你已完成自己的计划，不执行交易。\n每分钟 +1 经验（每天最多 180），前 3 次摸头各 +2。")
         for var in (top, awards):
             tk.Label(w, textvariable=var, bg=PAPER, fg=GREEN, font=(FONT, 10)).pack(pady=4)
         row = tk.Frame(w, bg=PAPER)
@@ -193,14 +196,44 @@ class Preferences:
 
         for label, fn in [
             ("今日已复盘", lambda: refresh("review")),
-            ("已执行计划", lambda: refresh("plan")),
+            ("今日计划打卡", lambda: refresh("plan")),
             ("刷新", refresh),
         ]:
             button(row, label, fn).pack(side="left", padx=4)
         refresh()
 
+    def export_data(self):
+        path = filedialog.asksaveasfilename(parent=self.options, defaultextension=".json", initialfile="Xiaoman-backup.json")
+        if path:
+            try:
+                self.store.save()
+                shutil.copy2(self.store.path, path)
+            except OSError:
+                messagebox.showerror("备份失败", "请检查文件权限。", parent=self.options)
+
+    def import_data(self):
+        path = filedialog.askopenfilename(parent=self.options, title="选择原 Windows 账户下的 Xiaoman.json 或备份")
+        if not path:
+            return
+        if not messagebox.askyesno("导入数据", "用所选文件恢复日记、规则和设置？当前数据将先保留备份。", parent=self.options):
+            return
+        try:
+            self.store.import_data(path)
+        except Exception:
+            messagebox.showerror("无法导入", "文件无效或不属于当前 Windows 账户，原数据未被替换。", parent=self.options)
+            return
+        self.life = Life(self.store.life)
+        self.generation += 1
+        self.busy.clear()
+        getattr(self, "request_started", {}).clear()
+        self.buddy.invalidate()
+        self.buddy.routine.reset()
+        self.refresh()
+        messagebox.showinfo("已恢复", "数据已恢复，退出并重新打开小满可应用所有设置。", parent=self.options)
+        self.close("options")
+
     def open_options(self):
-        w = self.window("options", "小满 · 设置中心", 540, 460)
+        w = self.window("options", "小满 · 设置中心", 560, 560)
         nav = ttk.Notebook(w)
         nav.pack(fill="both", expand=True, padx=10, pady=10)
         pages = []
@@ -264,6 +297,7 @@ class Preferences:
             ("fullscreen", "全屏时免打扰"),
             ("sound", "开启提醒声音"),
             ("ordinary_alerts", "普通行情消息也提醒"),
+            ("entry_alerts", "建仓候选主动提醒"),
         ):
             check(alerts, k, label)
         grid = line(alerts)
@@ -273,9 +307,14 @@ class Preferences:
             for j, (k, title) in enumerate((("muted_sound", "声音"), ("muted_tip", "气泡")), 1):
                 v = groups[k, key] = tk.BooleanVar(w, key not in self.cfg[k])
                 tk.Checkbutton(grid, text=title, bg=PAPER, variable=v).grid(row=i, column=j, padx=13)
-        text(alerts, "默认仅提示止盈止损。普通提醒最多每 90 秒一次，消息照常入库。")
+        text(alerts, "默认提示止盈止损和建仓候选。异动保留在情报站，普通提醒每 90 秒最多一次。")
+        button(alerts, "试听轻柔提示音", lambda: chime(self.store.path.parent)).pack()
         status = tk.StringVar(w)
-        text(network, "连接与消息同步", True)
+        text(network, "连接与消息同步 · 断网后自动重试，最长间隔 60 秒", True)
+        backups = line(network)
+        button(backups, "备份数据", self.export_data).pack(side="left")
+        button(backups, "导入旧配置 / 备份", self.import_data).pack(side="left")
+        button(backups, "打开数据目录", lambda: os.startfile(self.store.path.parent)).pack(side="left")
         tk.Label(
             network,
             textvariable=status,

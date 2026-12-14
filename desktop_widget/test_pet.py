@@ -65,7 +65,7 @@ class PetTests(unittest.TestCase):
             self.assertEqual(pd.Store(path).pending()[0]["detail"], "test-detail")
             path.write_text(json.dumps(dict(json.loads(raw), server="https://example.org")))
             self.assertEqual(pd.Store(path).auth, ["", ""])
-            self.assertEqual(list(Path(tmp).iterdir()), [path])
+            self.assertEqual(set(Path(tmp).iterdir()), {path, path.with_suffix(".json.bak")})
 
 
 @unittest.skipUnless(os.name == "nt", "Windows Tk menu")
@@ -89,7 +89,7 @@ class MenuTests(unittest.TestCase):
                     # Windows delivers the selected command after tk_popup returns.
                     app.menu.invoke("连接设置")
                     self.assertIsNotNone(app.settings)
-                    self.assertEqual(app.menu.index("end"), 14)
+                    self.assertEqual(app.menu.index("end"), 17)
                     app.close("settings")
                 self.assertEqual(popup.call_count, 2)
                 app.menu.invoke("开启自由活动")
@@ -106,10 +106,16 @@ class MenuTests(unittest.TestCase):
                 app.receive("state", {}, "需要授权，右键打开连接设置")
                 self.assertIsNone(app.settings)
 
+                app.busy.add("state")
+                app.request_started = {"state": time.monotonic() - 46}
+                generation = app.generation
+                app.pump()
+                self.assertEqual(app.generation, generation + 1)
+                self.assertNotIn("state", app.busy)
                 app.cfg.update(sound=False, fullscreen=False)
                 app.error = ""
                 app.trading = True
-                for kind, action in (("dataset_admitted", ""), ("pos_tp1", "coins"), ("pos_sl", "")):
+                for kind, action in (("dataset_admitted", "flag"), ("pos_tp1", "coins"), ("pos_sl", "")):
                     app.ingest([{"kind": kind, "event_ts": time.time() - 1}])
                     self.assertEqual(app.activity.action, action)
                 self.assertEqual(app.mode, "bell")
@@ -136,7 +142,9 @@ class MenuTests(unittest.TestCase):
                     self.assertIsNone(app.click)
                     center.assert_not_called()
                     app.release(event)
-                    center.assert_called_once()
+                    center.assert_not_called()
+                    self.assertEqual(app.activity.action, "heart")
+                    self.assertEqual(app.life.row["pets"], 1)
 
 
 class QuietBehaviorTests(unittest.TestCase):
@@ -148,7 +156,7 @@ class QuietBehaviorTests(unittest.TestCase):
         self.assertEqual(live_alerts(recent + [{"kind": "pos_sl", "received": 120}], 100), recent)
         self.assertEqual(live_alerts([{"kind": "pos_sl", "received": 102}], 100)[0]["kind"], "pos_sl")
         self.assertEqual(notification_candidates(recent, ordinary=True), [recent[1]])
-        self.assertEqual(notification_candidates(recent[:1]), [])
+        self.assertEqual(notification_candidates(recent[:1], entries=False), [])
         self.assertEqual(notification_candidates(recent[:1], ordinary=True), recent[:1])
 
     def test_stale_prices_do_not_drive_portfolio_and_dividends_count(self):

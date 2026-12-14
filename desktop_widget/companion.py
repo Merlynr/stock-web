@@ -149,7 +149,7 @@ class LastInput(ct.Structure):
     _fields_ = [("size", wt.UINT), ("tick", wt.DWORD)]
 
 
-def classify(exe, title="", idle=0, rules=None):
+def classify(exe, title="", idle=0, rules=None, infer=False):
     exe = exe.lower()
     if idle >= 300:
         return "nap"
@@ -158,8 +158,19 @@ def classify(exe, title="", idle=0, rules=None):
         for keyword, mode in (DEFAULT_RULES if rules is None else rules).items():
             if keyword and keyword.lower() in lower and mode in LABELS:
                 return mode
-        return ""
-    return PROCESS.get(exe, "")
+        return "think" if infer else ""
+    if exe in PROCESS:
+        return PROCESS[exe]
+    if infer:
+        lower = exe.removesuffix(".exe") + " " + title.lower()
+        for keyword, mode in (DEFAULT_RULES if rules is None else rules).items():
+            if keyword and keyword.lower() in lower and mode in LABELS:
+                return mode
+        for mode, names in APPS.items():
+            if any(len(name) >= 4 and name.lower() in lower for name in names.split()):
+                return mode
+        return "think"
+    return ""
 
 
 def sample(cfg):
@@ -188,11 +199,11 @@ def sample(cfg):
     info = LastInput(ct.sizeof(LastInput), 0)
     idle = ((k.GetTickCount() - info.tick) & 0xFFFFFFFF) / 1000 if u.GetLastInputInfo(ct.byref(info)) else 0
     title = ""
-    if exe in BROWSERS and cfg["titles"] and idle < 300 and u.GetForegroundWindow() == hwnd.value:
+    if ((exe in BROWSERS and cfg["titles"]) or (exe not in BROWSERS and cfg.get("app_titles", False))) and idle < 300 and u.GetForegroundWindow() == hwnd.value:
         text = ct.create_unicode_buffer(384)
         u.GetWindowTextW(hwnd, text, len(text))
         title = text.value
-    return classify(exe, title, idle, cfg["rules"])
+    return classify(exe, title, idle, cfg["rules"], cfg.get("infer_apps", True))
 
 
 class Routine:

@@ -13,9 +13,9 @@ from tkinter import messagebox, ttk
 
 from companion import DEFAULT_RULES, LABELS, SAMPLE_SECONDS, EventBridge, Routine, sample
 from feeds import SOURCES, financial_feed, merge_feeds, public_feed, safe_link
-from pet_data import HOME, fetch
+from pet_data import HOME, data_path, fetch
 
-KEY = hashlib.sha256(str(HOME).lower().encode()).hexdigest()[:16]
+KEY = hashlib.sha256(str(data_path()).lower().encode()).hexdigest()[:16]
 PAPER = "#fff7e4"
 INK = "#512e25"
 GOLD = "#ffd273"
@@ -253,6 +253,8 @@ class Buddy:
         text(a, "只在本机识别，按需开启", True)
         check(a, "sense", "跟随前台应用（每 3 秒采样）", self.cfg["sense"])
         check(a, "titles", "允许在本机匹配浏览器当前窗口标题", self.cfg["titles"])
+        check(a, "infer_apps", "推测未匹配应用，无法识别时显示专注陪伴", self.cfg["infer_apps"])
+        check(a, "app_titles", "允许在本机匹配其他应用窗口标题", self.cfg["app_titles"])
         check(a, "learn", "记住最近 28 天各时段的活动类别和时长", self.cfg["learn"])
         check(a, "events", "接收本地 IDE / Git 事件（独立开关）", self.cfg["events"])
         text(

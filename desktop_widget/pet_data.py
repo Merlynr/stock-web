@@ -1,10 +1,11 @@
-"""小满的数据层。持久数据只写入 EXE 旁边的一个 JSON。"""
+"""小满的数据层。账户目录保存加密配置和备份，升级程序不覆盖个人数据。"""
 
 import base64
 import ctypes as ct
 import json
 import math
 import os
+import shutil
 import socket
 import ssl
 import sys
@@ -22,11 +23,29 @@ else:
 
 CST = timezone(timedelta(hours=8))
 HOME = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+def data_path():
+    return Path(os.environ.get("LOCALAPPDATA", str(HOME))) / "Xiaoman" / "Xiaoman.json"
+
+
+def read_saved(path):
+    obj = json.loads(path.read_text("utf-8-sig"))
+    if not isinstance(obj, dict):
+        raise ValueError("配置格式无效")
+    if obj.get("protected"):
+        vault = json.loads(zlib.decompress(protect(base64.b64decode(obj["protected"]), True)))
+        if not isinstance(vault, dict) or not isinstance(vault.get("life", {}), dict):
+            raise ValueError("陪伴数据格式无效")
+    return obj
+
+
 DEFAULT = dict(
     server="https://stock.taiche.eu.org",
     privacy=True,
     sound=True,
     ordinary_alerts=False,
+    entry_alerts=True,
+    infer_apps=True,
+    app_titles=False,
     hover_summary=False,
     pet_scale=2,
     roaming=False,
@@ -127,7 +146,13 @@ def rank(a):
 
 class Store:
     def __init__(self, path=None):
-        self.path = path or HOME / "Xiaoman.json"
+        self.path = Path(path) if path is not None else data_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if path is None and not self.path.exists() and (HOME / "Xiaoman.json").exists():
+            legacy = HOME / "Xiaoman.json"
+            read_saved(legacy)
+            shutil.copy2(legacy, self.path)
+        self.recovered = False
         self.cfg = DEFAULT.copy()
         self.auth = ["", ""]
         self.rows = []
@@ -138,7 +163,16 @@ class Store:
         self.feeds = []
         self.cfg.update(excluded=[], keywords=[], rules=website_rules({}))
         if self.path.exists():
-            obj = json.loads(self.path.read_text("utf-8-sig"))
+            try:
+                obj = read_saved(self.path)
+            except (ValueError, OSError, zlib.error):
+                backup = self.path.with_suffix(".json.bak")
+                if not backup.exists():
+                    raise
+                obj = read_saved(backup)
+                shutil.copy2(self.path, self.path.with_suffix(".json.damaged"))
+                shutil.copy2(backup, self.path)
+                self.recovered = True
             self.cfg.update({k: obj[k] for k in DEFAULT if k in obj})
             for k in ("swing", "market_drop", "watch_drop", "confirmations"):
                 try:
@@ -152,7 +186,7 @@ class Store:
                 if not isinstance(self.cfg[k], list):
                     self.cfg[k] = []
             for k in ("tray", "quiet", "hide_full", "fullscreen", "updates", "server_updates", "preview_updates",
-                      "ordinary_alerts", "hover_summary"):
+                      "ordinary_alerts", "hover_summary", "entry_alerts", "infer_apps", "app_titles"):
                 self.cfg[k] = self.cfg[k] is True
             if not isinstance(self.cfg["outfit"], str):
                 self.cfg["outfit"] = "自动"
@@ -217,9 +251,27 @@ class Store:
                 tmp.unlink(missing_ok=True)
                 raise
         try:
+            if self.path.exists():
+                read_saved(self.path)
+                shutil.copy2(self.path, self.path.with_suffix(".json.bak"))
             os.replace(tmp, self.path)
         finally:
             tmp.unlink(missing_ok=True)
+
+    def import_data(self, source):
+        # Validate a copy so importing never changes the selected backup.
+        with tempfile.TemporaryDirectory() as folder:
+            candidate = Path(folder) / "Xiaoman.json"
+            shutil.copy2(source, candidate)
+            other = Store(candidate)
+        shutil.copy2(self.path, self.path.with_suffix(".json.before-import"))
+        for name in ("cfg", "life", "routine"):
+            current = getattr(self, name)
+            current.clear()
+            current.update(getattr(other, name))
+        for name in ("auth", "rows", "cursor", "gap", "feeds"):
+            setattr(self, name, getattr(other, name))
+        self.save()
 
     def merge(self, alerts, now=None):
         now = now or time.time()
@@ -333,7 +385,7 @@ def diagnose(exc):
 
 
 def retry_delay(errors, base):
-    return max(base, min(900, max(15, base) * 2 ** min(errors, 6)))
+    return min(60, max(5, base) * 2 ** min(max(0, errors - 1), 4))
 
 
 def portfolio(rows):
@@ -361,9 +413,9 @@ def live_alerts(rows, now, *, recovering=False):
     return [row for row in rows if -5 <= now - row["received"] < 180]
 
 
-def notification_candidates(rows, ordinary=False):
+def notification_candidates(rows, ordinary=False, entries=True):
     important = [row for row in rows if urgent(row)]
-    return important or (rows if ordinary else [])
+    return important or ([r for r in rows if r.get("kind") == "dataset_admitted"] if entries else []) or (rows if ordinary else [])
 
 
 class Mood:
