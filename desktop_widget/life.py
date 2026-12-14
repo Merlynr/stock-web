@@ -3,6 +3,17 @@
 from collections import Counter
 from datetime import date
 
+TREE = {
+    "专注力": ("code", "pair", "terminal", "server", "bug", "commit", "build", "success", "study", "research", "puzzle", "book", "paper", "chart"),
+    "自律力": ("plan", "review"),
+    "陪伴力": ("pet", "minute", "visit"),
+}
+CAREERS = {
+    "程序员": ("code", "pair", "terminal", "server", "bug", "commit", "build", "success"),
+    "备考公": ("study", "research", "puzzle", "book"),
+}
+MILESTONES = ((0, "种子"), (10, "萌芽"), (40, "新枝"), (100, "成树"), (240, "繁茂"))
+
 OUTFITS = ("自动", "原装", "程序员眼镜", "机械键盘", "财神帽", "生日帽", "冬日帽")
 
 
@@ -40,9 +51,19 @@ class Life:
             if today not in history:
                 history.append(today)
                 self.data["xp"] = self.data.get("xp", 0) + 5
+                self.gain("自律力", 5, daily_cap=30)
             self.row.setdefault("plans", {})[name] = True
+            streaks = self.data.setdefault("streaks", {})
+            previous = plans[name][-2] if len(plans[name]) > 1 else ""
+            try:
+                consecutive = (date.fromisoformat(today) - date.fromisoformat(previous)).days == 1
+            except ValueError:
+                consecutive = False
+            streaks[name] = streaks.get(name, 0) + 1 if consecutive else 1
+            self.data["best_streak"] = max(self.data.get("best_streak", 0), streaks[name])
         elif event == "minute" and self.row["minutes"] < 180:
             self.data["xp"] = self.data.get("xp", 0) + 1
+            self.gain("陪伴力", 1, daily_cap=180)
         elif event == "pet" and self.row["pets"] < 3:
             self.data["xp"] = self.data.get("xp", 0) + 2
         if event == "pet":
@@ -53,6 +74,63 @@ class Life:
             if not self.row.get(event):
                 self.row[event] = True
                 self.data[event] = self.data.get(event, 0) + 1
+
+    def gain(self, branch, points, daily_cap):
+        branches = self.data.setdefault("branches", {})
+        branches[branch] = branches.get(branch, 0) + points
+        day = self.row
+        earned = day.setdefault("branch_xp", {})
+        before = earned.get(branch, 0)
+        earned[branch] = min(daily_cap, before + points)
+        branches[branch] -= before + points - earned[branch]
+
+    def activity(self, mode, seconds):
+        branch = "专注力" if mode in TREE["专注力"] else ""
+        # Switch theme only after sustained, positively classified foreground activity.
+        career = next((name for name, modes in CAREERS.items() if mode in modes), "")
+        if career and seconds >= 300:
+            self.data["career"] = career
+        career = self.data.get("career", "程序员")
+        career_branch = "工程路线" if career == "程序员" else "备考路线"
+        is_career_activity = mode in CAREERS.get(career, ())
+        if not branch or seconds < 300:
+            return False
+        cap = 30
+        earned = self.row.setdefault("branch_xp", {}).get(branch, 0)
+        points = min(seconds // 300, max(0, cap - earned))
+        changed = False
+        if points:
+            self.gain(branch, points, cap)
+            self.data["xp"] = self.data.get("xp", 0) + points
+            changed = True
+        if is_career_activity:
+            career_xp = self.data.setdefault("career_xp", {})
+            before = career_xp.get(career, 0)
+            daily = self.row.setdefault("career_xp", {})
+            add = min(seconds // 300, max(0, cap - daily.get(career, 0)))
+            if add:
+                daily[career] = daily.get(career, 0) + add
+                career_xp[career] = before + add
+                changed = True
+        return changed
+
+    def tree(self):
+        branches = self.data.setdefault("branches", {})
+        career = self.data.get("career", "程序员")
+        career_xp = self.data.setdefault("career_xp", {}).get(career, 0)
+        career_branch = "工程路线" if career == "程序员" else "备考路线"
+        lines = [f"成长树 · 当前主题 {career}（可切换，经验保留）"]
+        for name in TREE:
+            xp = branches.get(name, 0)
+            stage = max((label for n, label in MILESTONES if xp >= n), default="種子")
+            next_node = next(((n, label) for n, label in MILESTONES if n > xp), None)
+            progress = f"{xp} XP · {stage}"
+            if next_node:
+                progress += f" · 距{next_node[1]} {next_node[0]-xp}"
+            lines.append(f"{name}  ──  {progress}")
+        lines.append(f"最佳連續計畫打卡  {self.data.get('best_streak', 0)} 天")
+        lines.append("解鎖節點：種子 0 · 萌芽 10 · 新枝 40 · 成樹 100 · 繁茂 240 XP")
+        return "\n".join(lines)
 
     def describe(self, mode):
         visits = self.data["visits"]

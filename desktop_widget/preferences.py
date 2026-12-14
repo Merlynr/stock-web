@@ -168,15 +168,17 @@ class Preferences:
             self.updater.poll(self, now)
 
     def open_diary(self):
-        w = self.window("journal", "小满 · 陪伴日记", 510, 445)
+        w = self.window("journal", "小满 · 成长树与陪伴日记", 560, 560)
         top = tk.StringVar(w)
         awards = tk.StringVar(w)
         text(w, "小满成长树   ·   经验、亲密度与每日计划", True)
+        route = tk.StringVar(w, "成长主题会按持续识别到的前台活动自动切换")
+        tk.Label(w, textvariable=route, bg=PAPER, fg=GREEN, font=(FONT, 9)).pack(anchor="w", padx=14, pady=3)
         plan = tk.StringVar(w)
         entry = tk.Entry(w, textvariable=plan, font=(FONT, 10))
         entry.pack(fill="x", padx=14, pady=4)
         entry.insert(0, "例如：收盘复盘")
-        text(w, "计划打卡只记录你已完成的计划，每项每日 +5 经验，不执行交易。")
+        text(w, "每5分钟专注活动 +1 枝干经验（每日每枝30）；每分钟陪伴 +1 总经验；计划打卡 +5。")
         for var in (top, awards):
             tk.Label(w, textvariable=var, bg=PAPER, fg=GREEN, font=(FONT, 10)).pack(pady=4)
         row = tk.Frame(w, bg=PAPER)
@@ -191,11 +193,12 @@ class Preferences:
                 self.life.record(event)
                 self.save()
             a, b = self.life.describe(self.mode)
+            route.set("当前成长主题 · " + self.life.data.get("career", "程序员") + "（随前台活动自动切换）")
             top.set(a)
             awards.set("成就  ·  " + b)
             box.configure(state="normal")
             box.delete("1.0", "end")
-            box.insert("end", self.life.diary(self.buddy.routine.buckets, LABELS))
+            box.insert("end", self.life.tree() + "\n\n" + self.life.diary(self.buddy.routine.buckets, LABELS))
             box.configure(state="disabled")
 
         def check_plan():
