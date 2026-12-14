@@ -153,8 +153,8 @@ class Buddy:
                 and self.app.mode in ("idle", "nap")
                 and not self.app.risk_until
             ):
-                self.app.notify_news(new)
-                self.app.activity.play("paper", now, 6)
+                if self.app.notify_news(new):
+                    self.app.activity.play("paper", now, 6)
 
     def invalidate(self):
         self.epoch += 1

@@ -89,7 +89,7 @@ class MenuTests(unittest.TestCase):
                     # Windows delivers the selected command after tk_popup returns.
                     app.menu.invoke("连接设置")
                     self.assertIsNotNone(app.settings)
-                    self.assertEqual(app.menu.index("end"), 13)
+                    self.assertEqual(app.menu.index("end"), 14)
                     app.close("settings")
                 self.assertEqual(popup.call_count, 2)
                 app.menu.invoke("开启自由活动")
@@ -102,16 +102,15 @@ class MenuTests(unittest.TestCase):
                     self.assertEqual(client.Store(app.store.path).cfg["pet_scale"], scale)
                     self.assertEqual(int(app.canvas["height"]), client.OVERLAY_H * scale)
                 app.receive("state", {}, "需要授权，右键打开连接设置")
-                self.assertIsNotNone(app.settings)
-                app.close("settings")
+                self.assertIsNone(app.settings)
                 app.receive("state", {}, "需要授权，右键打开连接设置")
                 self.assertIsNone(app.settings)
 
-                app.cfg["sound"] = False
+                app.cfg.update(sound=False, fullscreen=False)
                 app.error = ""
                 app.trading = True
-                for kind, action in (("dataset_admitted", "flag"), ("pos_tp1", "coins"), ("pos_sl", "")):
-                    app.ingest([{"kind": kind, "event_ts": time.time()}])
+                for kind, action in (("dataset_admitted", ""), ("pos_tp1", "coins"), ("pos_sl", "")):
+                    app.ingest([{"kind": kind, "event_ts": time.time() - 1}])
                     self.assertEqual(app.activity.action, action)
                 self.assertEqual(app.mode, "bell")
                 self.assertEqual(app.target["kind"], "pos_sl")
@@ -126,3 +125,35 @@ class MenuTests(unittest.TestCase):
                     self.assertEqual(app.target["kind"], "pos_sl")
                     self.assertLessEqual(app.canvas.bbox(app.header)[3], app.canvas.bbox(app.message)[1])
                     self.assertLessEqual(tip[3], badge[1])
+
+                app.hide_tip()
+                with patch.object(app, "hit", return_value="pet"), patch.object(app, "open_center") as center:
+                    event = SimpleNamespace(x_root=50, y_root=50)
+                    app.press(event)
+                    app.release(event)
+                    self.assertIsNotNone(app.click)
+                    app.double(event)
+                    self.assertIsNone(app.click)
+                    center.assert_not_called()
+                    app.release(event)
+                    center.assert_called_once()
+
+
+class QuietBehaviorTests(unittest.TestCase):
+    def test_replayed_events_stay_silent_and_regular_alerts_are_opt_in(self):
+        from desktop_widget.pet_data import live_alerts, notification_candidates
+
+        recent = [{"kind": "dataset_admitted", "received": 99}, {"kind": "pos_sl", "received": 98}]
+        self.assertEqual(live_alerts(recent, 100, recovering=True), [])
+        self.assertEqual(live_alerts(recent + [{"kind": "pos_sl", "received": 120}], 100), recent)
+        self.assertEqual(live_alerts([{"kind": "pos_sl", "received": 102}], 100)[0]["kind"], "pos_sl")
+        self.assertEqual(notification_candidates(recent, ordinary=True), [recent[1]])
+        self.assertEqual(notification_candidates(recent[:1]), [])
+        self.assertEqual(notification_candidates(recent[:1], ordinary=True), recent[:1])
+
+    def test_stale_prices_do_not_drive_portfolio_and_dividends_count(self):
+        from desktop_widget.pet_data import portfolio
+
+        row = {"shares": 100, "buy_price": 12.44, "current_price": 11.62, "dividend_cash": 20.1}
+        self.assertIsNone(portfolio([{**row, "quote_status": "stale"}]))
+        self.assertAlmostEqual(portfolio([{**row, "quote_status": "live"}])[0], -61.9)

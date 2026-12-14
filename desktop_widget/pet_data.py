@@ -3,6 +3,7 @@
 import base64
 import ctypes as ct
 import json
+import math
 import os
 import socket
 import ssl
@@ -25,6 +26,8 @@ DEFAULT = dict(
     server="https://stock.taiche.eu.org",
     privacy=True,
     sound=True,
+    ordinary_alerts=False,
+    hover_summary=False,
     pet_scale=2,
     roaming=False,
     tray=True,
@@ -147,7 +150,8 @@ class Store:
             for k in ("muted_sound", "muted_tip"):
                 if not isinstance(self.cfg[k], list):
                     self.cfg[k] = []
-            for k in ("tray", "quiet", "hide_full", "fullscreen", "updates", "server_updates"):
+            for k in ("tray", "quiet", "hide_full", "fullscreen", "updates", "server_updates",
+                      "ordinary_alerts", "hover_summary"):
                 self.cfg[k] = self.cfg[k] is True
             if not isinstance(self.cfg["outfit"], str):
                 self.cfg["outfit"] = "自动"
@@ -225,13 +229,20 @@ class Store:
         self.report_updated = False
         new = []
         for a in alerts:
-            ts = float(a.get("event_ts") or now)
-            if now - ts >= 30 * 86400:
+            if not isinstance(a, dict):
+                continue
+            try:
+                ts = float(a.get("event_ts") or now)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(ts) or ts <= 0 or now - ts >= 30 * 86400 or ts > now + 300:
                 continue
             key = "|".join(
                 str(a.get(k, "")) for k in ("event_ts", "code", "kind", "time", "signal", "detail")
             )
             if category(a) == "简报":
+                if not a.get("report_day"):
+                    continue
                 key = f"{a['kind']}:{a['report_day']}"
                 old = existing.get(key)
                 if old and ts > old["received"]:
@@ -328,13 +339,30 @@ def portfolio(rows):
     valid = [
         p
         for p in rows
-        if p.get("current_price", 0) > 0 and p.get("shares", 0) > 0 and p.get("buy_price", 0) > 0
+        if position_quote_ok(p) and p.get("shares", 0) > 0 and p.get("buy_price", 0) > 0
     ]
     if not valid or len(valid) != len(rows):
         return None
     cost = sum(p["shares"] * p["buy_price"] for p in valid)
-    value = sum(p["shares"] * p["current_price"] for p in valid)
+    value = sum(p["shares"] * p["current_price"] + (p.get("dividend_cash") or 0) for p in valid)
     return value - cost, (value / cost - 1) * 100
+
+
+def position_quote_ok(row):
+    return bool(row.get("current_price", 0) > 0
+                and row.get("quote_status", "live") in ("live", "closed")
+                and row.get("corporate_action_status", "ready") == "ready")
+
+
+def live_alerts(rows, now, *, recovering=False):
+    if recovering:
+        return []
+    return [row for row in rows if -5 <= now - row["received"] < 180]
+
+
+def notification_candidates(rows, ordinary=False):
+    important = [row for row in rows if urgent(row)]
+    return important or (rows if ordinary else [])
 
 
 class Mood:

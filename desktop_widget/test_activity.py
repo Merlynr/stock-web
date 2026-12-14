@@ -27,7 +27,7 @@ class ActivityTests(unittest.TestCase):
     def test_important_messages_preempt_actions(self):
         for name in ("look", "heart", "flag", "walk", "run", "rest", "yawn"):
             self.a.play(name, 1, 3)
-            self.assertEqual(self.pose(2, "bell", busy=True, held=True, snooze=True), "bell")
+            self.assertEqual(self.pose(2, "bell", busy=True, snooze=True), "bell")
             self.assertEqual(self.pose(3), "idle")
         self.a.play("coins", 5, 2)
         self.assertEqual(self.pose(6, "bell"), "coins")
@@ -35,6 +35,9 @@ class ActivityTests(unittest.TestCase):
 
     def test_gesture_scan_and_sleep(self):
         self.assertEqual(self.pose(1, held=True), "lift")
+        self.assertEqual(self.pose(1, "bell", held=True, snooze=True), "lift")
+        self.assertEqual(self.pose(1, "idle", companion="pair", paused=True), "idle")
+        self.assertEqual(self.pose(1, "idle", preview="pair", paused=True), "pair")
         self.assertEqual(self.pose(1, busy=True), "scan")
         self.assertEqual(self.pose(1, snooze=True, busy=True), "nap")
         self.a.play("heart", 1, 2)

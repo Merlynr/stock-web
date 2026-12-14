@@ -25,7 +25,10 @@ from pet_data import (
     category,
     diagnose,
     fetch,
+    live_alerts,
+    notification_candidates,
     portfolio,
+    position_quote_ok,
     retry_delay,
     urgent,
 )
@@ -72,6 +75,10 @@ def bar(parent):
     return row
 
 
+def display_key(item):
+    return item.get("id") or item.get("code") or item.get("name")
+
+
 class Client(Preferences, Pet):
     def __init__(self, root, store):
         self.store = store
@@ -81,6 +88,8 @@ class Client(Preferences, Pet):
         self.commands = queue.Queue()
         self.tray = Tray(self.commands)
         self.hidden = self.full_hidden = self.in_full = False
+        self.full_override = False
+        self.hide_deadline = 0
         self.full_check = 0
         self.errors = 0
         self.catching_up = False
@@ -90,7 +99,6 @@ class Client(Preferences, Pet):
         self.life = Life(store.life)
         self.updater = Updater()
         self.closing = False
-        self.auth_prompted = False
         self.report_status = "等待连接"
         self.trading = self.paused = False
         self.sample = None
@@ -98,13 +106,18 @@ class Client(Preferences, Pet):
         self.scan = self.status = ""
         self.positions, self.watch, self.indices = [], [], []
         self.mood = Mood(self.cfg)
-        self.mode = "bell" if self.store.pending() else "idle"
+        self.mode = "idle"
         self.risk_until = 0
         self.frame = 0
         self.cache = OrderedDict()
         self.activity = Activity(time.monotonic())
         self.hover = self.pressed = self.stroked = self.moved = False
         self.hold_timer = None
+        self.hover_timer = None
+        self.quiet_until = self.next_ordinary = 0
+        self.press_kind = ""
+        self.press_target = None
+        self.tip_priority = False
         self.last_pose = None
         self.jump_until = 0
         self.bounds_check = 0
@@ -160,10 +173,10 @@ class Client(Preferences, Pet):
         c.bind("<ButtonRelease-1>", self.release)
         c.bind("<Double-Button-1>", self.double)
         c.bind("<Enter>", self.approach)
-        c.bind("<Leave>", lambda e: setattr(self, "hover", False))
+        c.bind("<Leave>", self.leave)
         root.protocol("WM_DELETE_WINDOW", self.exit)
         self.badge()
-        self.summary()
+        self.hide_tip()
         self.tick()
         self.pump()
 
@@ -182,13 +195,37 @@ class Client(Preferences, Pet):
 
     def approach(self, e):
         self.hover = True
-        if not self.target and not self.snooze and not self.pressed:
+        if self.cfg["hover_summary"] and not self.target and not self.snooze and not self.pressed:
+            self.hover_timer = self.root.after(700, self.hover_summary)
+
+    def hover_summary(self):
+        self.hover_timer = None
+        if self.hover and not self.target and not self.pressed and not self.silent():
             self.activity.play("look", time.monotonic(), 1.25)
-            self.summary()
+            if not self.store.pending():
+                self.summary()
+
+    def leave(self, e):
+        self.hover = False
+        self.cancel_timer("hover_timer")
+
+    def cancel_timer(self, field):
+        timer = getattr(self, field)
+        if timer is not None:
+            self.root.after_cancel(timer)
+            setattr(self, field, None)
+
+    def hit(self):
+        tags = self.canvas.gettags("current")
+        if "tip" in tags:
+            return "tip"
+        if "badge" in tags:
+            return "badge"
+        return "pet" if self.sprite in self.canvas.find_withtag("current") else ""
 
     def stroke(self):
         self.hold_timer = None
-        if self.pressed and not self.moved:
+        if self.pressed and not self.moved and not self.snooze and not self.silent():
             self.stroked = True
             self.life.record("pet")
             self.activity.play("heart", time.monotonic(), 1.8)
@@ -197,15 +234,21 @@ class Client(Preferences, Pet):
         self.skip = False
         self.pressed = True
         self.stroked = False
+        self.press_kind = self.hit()
+        self.press_target = self.target
+        self.cancel_timer("hover_timer")
+        self.cancel_timer("hold_timer")
         super().press(e)
-        if self.sprite in self.canvas.find_withtag("current"):
+        if self.press_kind == "pet" and not self.snooze and not self.silent():
             self.hold_timer = self.root.after(500, self.stroke)
 
     def drag(self, e):
-        if not self.pressed:
+        if not self.pressed or self.press_kind != "pet":
             return
         super().drag(e)
         if self.moved:
+            self.cancel_timer("hold_timer")
+            self.cancel_timer("click")
             self.activity.cancel(time.monotonic())
 
     def constrain(self):
@@ -218,18 +261,23 @@ class Client(Preferences, Pet):
         return nx, ny
 
     def release(self, e):
-        self.pressed = False
-        if self.hold_timer:
-            self.root.after_cancel(self.hold_timer)
-            self.hold_timer = None
-        if self.skip or (self.stroked and not self.moved):
+        if not self.pressed:
             return
+        self.pressed = False
+        self.cancel_timer("hold_timer")
         if self.moved:
             self.root.update_idletasks()
             x, y = self.constrain()
             self.cfg.update(x=x, y=y)
             self.save()
-        elif "tip" in self.canvas.gettags("current"):
+        elif self.press_kind != self.hit() or self.stroked:
+            return
+        elif self.skip and self.press_kind == "pet":
+            if self.center:
+                self.close("center")
+            else:
+                self.open_center()
+        elif self.press_kind == "tip" and self.press_target is self.target:
             if self.target and "news_id" in self.target:
                 self.buddy.open(4, self.target["news_id"])
             elif self.target:
@@ -238,23 +286,22 @@ class Client(Preferences, Pet):
                 self.configure()
             else:
                 self.open_center()
-        elif "badge" in self.canvas.gettags("current"):
+        elif self.press_kind == "badge":
             self.open_center()
-        else:
-            self.click = self.root.after(ctypes.windll.user32.GetDoubleClickTime(), self.summary)
+        elif self.press_kind == "pet":
+            self.cancel_timer("click")
+            self.click = self.root.after(ctypes.windll.user32.GetDoubleClickTime(), self.single_click)
+
+    def single_click(self):
+        self.click = None
+        self.summary(manual=True)
 
     def double(self, e):
-        if self.sprite not in self.canvas.find_withtag("current"):
-            self.press(e)
-            return
-        super().press(e)
-        self.skip = True
-        if self.click:
-            self.root.after_cancel(self.click)
-        if self.center:
-            self.close("center")
-        else:
-            self.open_center()
+        self.press(e)
+        if self.press_kind == "pet":
+            self.cancel_timer("hold_timer")
+            self.cancel_timer("click")
+            self.skip = True
 
     def popup(self, e):
         # Windows can dispatch the selection after tk_popup returns. Keep
@@ -271,6 +318,7 @@ class Client(Preferences, Pet):
             ("暂停行为感知" if self.cfg["sense"] else "开启行为感知", self.buddy.switch),
             ("唤醒" if self.snooze else "休眠（仍接收重要消息）", self.sleep),
             ("开启声音" if not self.cfg["sound"] else "静音", lambda: self.toggle("sound")),
+            ("结束临时免打扰" if self.quiet_until > time.monotonic() else "安静 30 分钟", self.pause_tips),
             ("显示金额" if self.cfg["privacy"] else "隐藏金额", lambda: self.toggle("privacy")),
             ("立即刷新", self.refresh),
             ("退出小满", lambda: self.root.after_idle(self.exit)),
@@ -283,7 +331,10 @@ class Client(Preferences, Pet):
             command=self.toggle_roaming,
         )
         self.activity.cancel(time.monotonic())
-        menu.tk_popup(e.x_root, e.y_root)
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            menu.grab_release()
 
     def toggle_roaming(self):
         self.cfg["roaming"] = not self.cfg["roaming"]
@@ -348,7 +399,13 @@ class Client(Preferences, Pet):
         self.snooze = not self.snooze
         self.buddy.routine.reset()
         self.buddy.clear_action()
-        self.summary()
+        self.hide_tip()
+
+    def pause_tips(self):
+        now = time.monotonic()
+        self.quiet_until = 0 if self.quiet_until > now else now + 1800
+        self.activity.cancel(now)
+        self.hide_tip()
 
     def tick(self):
         if self.hidden or self.full_hidden:
@@ -379,8 +436,10 @@ class Client(Preferences, Pet):
                 or self.studio
                 or self.options
                 or self.journal
+                or self.silent()
             ),
-            companion=self.buddy.pose(now),
+            companion="" if self.silent() else self.buddy.pose(now),
+            preview=self.buddy.preview if now < self.buddy.preview_until else "",
         )
         walking = mode in ("walk", "run")
         if walking:
@@ -429,18 +488,17 @@ class Client(Preferences, Pet):
         self.canvas.itemconfigure("badge", state="normal" if count else "hidden")
         self.canvas.itemconfigure(self.number, text=str(count) if count < 100 else "99+")
 
-    def bubble(self, title, msg, target=None, sticky=False):
-        if self.silent():
-            return
-        if self.hide:
-            self.root.after_cancel(self.hide)
-            self.hide = None
+    def bubble(self, title, msg, target=None, *, priority=False, manual=False):
+        if not manual and (self.silent() or (self.tip_priority and not priority)):
+            return False
+        self.cancel_timer("hide")
         self.target = target
+        self.tip_priority = priority
         self.canvas.itemconfigure("tip", state="normal")
         self.tip_text = (title, msg)
         self.draw_tip_text()
-        if not sticky:
-            self.hide = self.root.after(6500, self.hide_tip)
+        self.hide = self.root.after(8500 if priority else 6500, self.expire_tip)
+        return True
 
     def draw_tip_text(self):
         title, msg = self.tip_text
@@ -454,9 +512,14 @@ class Client(Preferences, Pet):
                 text = text[:-1]
                 self.canvas.itemconfigure(item, text=text + "…")
 
-    def hide_tip(self):
+    def expire_tip(self):
         self.hide = None
+        self.hide_tip()
+
+    def hide_tip(self):
+        self.cancel_timer("hide")
         self.target = None
+        self.tip_priority = False
         self.canvas.itemconfigure("tip", state="hidden")
 
     def totals(self):
@@ -470,28 +533,29 @@ class Client(Preferences, Pet):
         money = "" if self.cfg["privacy"] else f"  {total[0]:+,.2f} 元"
         return f"持仓浮盈亏 {total[1]:+.2f}%{money}"
 
-    def summary(self):
+    def summary(self, manual=False):
         pending = self.store.pending()
-        if pending:
-            self.alert_tip(pending[0])
+        if pending and manual:
+            self.alert_tip(pending[0], manual=True)
         elif self.error:
-            self.bubble("小满 · 连接状态", self.error, sticky=True)
+            self.bubble("小满 · 连接状态", self.error, manual=manual)
         elif self.snooze:
             self.hide_tip()
         else:
             if self.mode in ("eat", "watch", "market", "jump"):
-                self.bubble(MODES[self.mode][0] + " · " + self.scan, self.totals())
+                self.bubble(MODES[self.mode][0] + " · " + self.scan, self.totals(), manual=manual)
             else:
-                self.bubble(self.status + " · " + self.scan, self.totals())
+                self.bubble(self.status + " · " + self.scan, self.totals(), manual=manual)
 
-    def alert_tip(self, a):
-        if category(a) in self.cfg["muted_tip"]:
+    def alert_tip(self, a, *, manual=False):
+        if category(a) in self.cfg["muted_tip"] and not manual:
             return
-        self.bubble(
+        return self.bubble(
             ("待确认" if urgent(a) else category(a)) + " · " + a.get("name", ""),
             a.get("signal", "点击查看详情") + "  ›",
             a,
-            urgent(a),
+            priority=urgent(a),
+            manual=manual,
         )
 
     def launch(self, kind):
@@ -545,7 +609,8 @@ class Client(Preferences, Pet):
         except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError):
             self.error = "数据格式异常，请检查服务版本"
             self.next_poll = time.monotonic() + 30
-            self.summary()
+            self.mode = "offline"
+            self.render()
         finally:
             if not self.closing:
                 self.root.after(500 if self.hidden or self.full_hidden else 250, self.pump)
@@ -589,13 +654,10 @@ class Client(Preferences, Pet):
             if msg:
                 self.errors += 1
                 self.next_poll = now + retry_delay(self.errors, self.cfg["poll_seconds"])
-                self.mode = "bell" if self.store.pending() else "offline"
-                self.summary()
+                self.mode = "offline"
+                if not self.tip_priority:
+                    self.hide_tip()
                 self.render()
-                if msg.startswith("需要授权") and not self.auth_prompted:
-                    self.auth_prompted = True
-                    if not self.settings and not self.snooze and not self.silent():
-                        self.configure()
                 return
             self.errors = 0
             if not self.trading and data.get("trading_session"):
@@ -654,21 +716,20 @@ class Client(Preferences, Pet):
     def ingest(self, alerts, reconnected=False, replay=False, cursor=None):
         before = len(self.store.rows)
         new = self.store.merge(alerts)
-        # Live alerts appear on every page. Only surface them on the first page.
-        fresh = [a for a in new if time.time() - a["received"] < 180 and (not replay or not a.get("uid"))]
+        fresh = live_alerts(new, time.time(), recovering=reconnected or replay)
         if fresh:
             row = self.life.row
             row["alerts"] = row.get("alerts", 0) + len(fresh)
         recent = {a["kind"] for a in fresh}
+        priority = any(urgent(a) for a in fresh)
         now = time.monotonic()
-        if recent & RISK or any(a["kind"] in RISK for a in self.store.pending()):
+        if recent & RISK and not self.silent() and (priority or self.cfg["ordinary_alerts"]):
             self.activity.cancel(now)
-            if any(a["kind"] in RISK and not urgent(a) and time.time() - a["received"] < 180 for a in new):
-                self.risk_until = now + 6.5
-        elif not self.snooze and not self.risk_until:
-            if recent & {"pos_tp1", "pos_tp2", "price_tp"}:
+            self.risk_until = now + 6.5
+        elif not self.snooze and not self.risk_until and not self.silent():
+            if priority and recent & {"pos_tp1", "pos_tp2", "price_tp"}:
                 self.activity.play("coins", now, 2)
-            elif "dataset_admitted" in recent and not self.store.pending():
+            elif self.cfg["ordinary_alerts"] and self.ordinary_allowed() and "dataset_admitted" in recent:
                 self.activity.play("flag", now, 3)
         moved = cursor is not None and cursor != self.store.cursor
         if moved:
@@ -677,27 +738,24 @@ class Client(Preferences, Pet):
             self.save()
         self.badge()
         self.update_mood()
-        if (
-            (self.store.pending() and (new or not self.target))
-            or reconnected
-            or before > len(self.store.rows)
-        ):
-            self.summary()
-        tips = [a for a in fresh if category(a) not in self.cfg["muted_tip"]]
-        if tips and not self.snooze and not self.store.pending():
-            self.alert_tip(tips[0])
-        if (
-            self.cfg["sound"]
-            and not self.silent()
-            and any(
-                category(a) not in self.cfg["muted_sound"] and (not self.snooze or urgent(a)) for a in fresh
-            )
-        ):
+        self.notify_alerts(fresh)
+
+    def notify_alerts(self, fresh):
+        if self.silent():
+            return
+        choices = notification_candidates(fresh, self.cfg["ordinary_alerts"] and self.ordinary_allowed())
+        if not choices:
+            return
+        tips = [a for a in choices if category(a) not in self.cfg["muted_tip"]]
+        played = bool(tips and self.alert_tip(tips[0]))
+        if self.cfg["sound"] and any(category(a) not in self.cfg["muted_sound"] for a in choices):
             winsound.MessageBeep()
+            played = True
+        if played and not urgent(choices[0]):
+            self.next_ordinary = time.monotonic() + 90
 
     def update_mood(self):
-        pending = self.store.pending()
-        if pending or self.risk_until:
+        if self.risk_until and not self.silent():
             mode = "bell"
             self.buddy.clear_action()
         elif self.error:
@@ -720,10 +778,11 @@ class Client(Preferences, Pet):
             if mode == "jump":
                 self.jump_until = time.monotonic() + 2
             self.frame = 0
-            if mode in ("jump", "eat", "market", "watch") and not self.snooze and not self.target:
+            if mode in ("jump", "eat", "market", "watch") and self.cfg["ordinary_alerts"] and self.ordinary_allowed():
                 group = {"jump": "持仓", "eat": "持仓", "market": "大盘", "watch": "自选"}[mode]
                 if group not in self.cfg["muted_tip"]:
-                    self.bubble(MODES[mode][0], MODES[mode][1])
+                    if self.bubble(MODES[mode][0], MODES[mode][1]):
+                        self.next_ordinary = time.monotonic() + 90
         self.mode = mode
 
     def close(self, which):
@@ -811,7 +870,7 @@ class Client(Preferences, Pet):
             self.busy.clear()
             self.close("settings")
             self.error = "正在连接…"
-            self.summary()
+            self.hide_tip()
             self.refresh()
 
         button(w, "保存并连接", apply).pack(pady=8)
@@ -825,6 +884,7 @@ class Client(Preferences, Pet):
             self.center.lift()
             return
         w = self.window("center", "小满 · 情报站", 550, 530)
+        self.painted_rows = None
         head = bar(w)
         label(head, "小满的情报站", size=14).pack(side="left")
         for title, cmd in [
@@ -844,7 +904,8 @@ class Client(Preferences, Pet):
             self.tabs[name] = b
         self.filters = bar(w)
         self.category = tk.StringVar(w, "全部")
-        self.period = tk.StringVar(w, "近30天")
+        start_filter = "待确认" if self.store.pending() else "未读" if any(not a["read"] for a in self.store.rows) else "近30天"
+        self.period = tk.StringVar(w, start_filter)
         for var, values in [
             (self.category, ("全部", "持仓", "推荐", "异动", "自选", "大盘")),
             (self.period, ("近30天", "今日", "未读", "待确认")),
@@ -893,7 +954,8 @@ class Client(Preferences, Pet):
         self.save()
         self.badge()
         self.update_mood()
-        self.summary()
+        if self.target and self.target.get("read"):
+            self.hide_tip()
         self.render()
 
     def render(self):
@@ -915,10 +977,8 @@ class Client(Preferences, Pet):
             amount = metrics["amount"]
             tag = "估算" if metrics["estimated"] else "核算"
             day = "   今日盈亏缺失" if amount is None else f"   今日{tag} {amount:+,.2f} 元"
-        elif (
-            self.positions
-            and not self.cfg["privacy"]
-            and all(p.get("current_price", 0) > 0 and p.get("day_pct", -100) > -100 for p in self.positions)
+        elif self.positions and not self.cfg["privacy"] and all(
+            position_quote_ok(p) and p.get("day_pct", -100) > -100 for p in self.positions
         ):
             # Estimate for current shares only. No intraday executions are available.
             amount = sum(
@@ -929,8 +989,14 @@ class Client(Preferences, Pet):
         self.info.config(text=status + "\n" + self.totals() + day, fg=RED if self.error else GREEN)
         lb = self.listbox
         offset = lb.yview()[0]
-        lb.delete(0, "end")
+        selected = lb.curselection()
+        old_display = getattr(self, "display", [])
+        selected_key = None
+        if getattr(self, "display_page", None) == self.page and selected and selected[0] < len(old_display):
+            selected_key = display_key(old_display[selected[0]])
+        self.display_page = self.page
         self.display = []
+        rows = []
         self.foot.config(
             text="按北京时间生成  ·  点击查看历史简报"
             if self.page == "简报"
@@ -942,9 +1008,7 @@ class Client(Preferences, Pet):
                     continue
                 self.display.append(a)
                 flag = "已读" if a["read"] else "未读"
-                lb.insert("end", f"  {flag}    {a['date']}    {a['time']}    {a['signal']}")
-                if not a["read"]:
-                    lb.itemconfig("end", fg=GREEN)
+                rows.append((f"  {flag}    {a['date']}    {a['time']}    {a['signal']}", INK if a["read"] else GREEN))
         elif self.page == "消息":
             for a in self.store.rows:
                 cat, period = self.category.get(), self.period.get()
@@ -958,12 +1022,10 @@ class Client(Preferences, Pet):
                     continue
                 self.display.append(a)
                 flag = "已读" if a["read"] else "确认!" if urgent(a) else "未读"
-                lb.insert(
-                    "end",
+                rows.append((
                     f" {flag}  {a['date'][5:]} {a.get('time', '')}  {category(a)}  {a.get('name', '')}  {a.get('signal', '')}",
-                )
-                if not a["read"]:
-                    lb.itemconfig("end", fg=RED if urgent(a) else GREEN)
+                    INK if a["read"] else RED if urgent(a) else GREEN,
+                ))
         else:
             for q in {"我的持仓": self.positions, "自选股": self.watch, "大盘": self.indices}[self.page]:
                 self.display.append(q)
@@ -973,15 +1035,16 @@ class Client(Preferences, Pet):
                 value = f"{price:.2f}   今日 {pct:+.2f}%" if price else "待报价"
                 if self.cfg["privacy"] and self.page != "大盘" and price:
                     value = f"今日 {pct:+.2f}%"
-                if is_pos and price:
-                    value += f"  浮盈亏 {q['pnl_pct']:+.2f}%"
-                lb.insert("end", f"  {q.get('name', '')}  {q['code']}    {value}")
-                lb.itemconfig("end", fg=RED if pct > 0 else GREEN if pct < 0 else INK)
+                if is_pos:
+                    if not position_quote_ok(q):
+                        value = "报价待核验"
+                    else:
+                        value += f"  浮盈亏 {q['pnl_pct']:+.2f}%"
+                    if "sellable_shares" in q:
+                        value += f"  可卖 {q['sellable_shares']} 股"
+                rows.append((f"  {q.get('name', '')}  {q['code']}    {value}", RED if pct > 0 else GREEN if pct < 0 else INK))
         if not self.display:
-            lb.insert(
-                "end",
-                "   "
-                + (
+            rows.append(("   " + (
                     (
                         self.market_error
                         if self.page == "大盘"
@@ -990,9 +1053,21 @@ class Client(Preferences, Pet):
                         else ""
                     )
                     or "暂无记录"
-                ),
-            )
+                ), INK))
+        if (self.page, rows) == getattr(self, "painted_rows", None):
+            return
+        self.painted_rows = self.page, rows
+        lb.delete(0, "end")
+        for line, color in rows:
+            lb.insert("end", line)
+            lb.itemconfig("end", fg=color)
         lb.yview_moveto(offset)
+        if selected_key:
+            for index, item in enumerate(self.display):
+                if display_key(item) == selected_key:
+                    lb.selection_set(index)
+                    lb.activate(index)
+                    break
 
     def select(self, e):
         sel = self.listbox.curselection()
@@ -1023,6 +1098,12 @@ class Client(Preferences, Pet):
                 lines.append("隐私模式已隐藏提醒正文。点击下方「本次显示金额」查看。")
             else:
                 lines.append(a.get("detail", ""))
+        if page == "我的持仓":
+            if not position_quote_ok(a):
+                lines.append("报价或公司行动待核验，以下为参考记录。")
+            for key, title in (("sellable_shares", "可卖"), ("locked_shares", "T+1 锁定")):
+                if key in a:
+                    lines.append(f"{title}    {a[key]} 股")
         if private and page in ("我的持仓", "自选股"):
             lines.append("隐私模式已开启。右键小满可显示金额。")
         if page == "大盘" or not private:
@@ -1039,16 +1120,19 @@ class Client(Preferences, Pet):
                 ("buy_low", "关注区下限"),
                 ("buy_high", "关注区上限"),
             ):
-                if a.get(k) is not None:
-                    lines.append(f"{title}    {a[k]}")
+                targets = a.get("adjusted_levels") or {}
+                value = targets.get(k, a.get(k))
+                if value is not None:
+                    lines.append(f"{title}    {value}")
         for k, title in (("day_pct", "今日"), ("pct", "涨跌幅"), ("pnl_pct", "持仓浮盈亏")):
             if a.get(k) is not None:
                 lines.append(f"{title}    {a[k]:+.2f}%")
         if page == "消息" and code and not private:
             pos = next((p for p in self.positions if p["code"] == code), None)
             if pos:
+                targets = a.get("adjusted_levels") or pos.get("adjusted_levels") or pos
                 lines.append(
-                    f"最近持仓快照    成本 {pos.get('buy_price')}    止损 {pos.get('stop_loss')}    止盈 {pos.get('tp1')} / {pos.get('tp2')}"
+                    f"最近持仓快照    成本 {pos.get('buy_price')}    止损 {targets.get('stop_loss')}    止盈 {targets.get('tp1')} / {targets.get('tp2')}"
                 )
         actions = bar(w)
         actions.pack_configure(side="bottom", pady=10)

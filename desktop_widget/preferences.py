@@ -52,6 +52,12 @@ class Preferences:
             messagebox.showwarning("小满", "托盘启动失败，保留桌面显示。", parent=self.root)
 
     def toggle_hidden(self):
+        if self.hidden or self.full_hidden:
+            self.reveal()
+            return
+        if self.hide_deadline:
+            self.hide_deadline = 0
+            return
         if not self.tray.icon:
             self.enable_tray()
             if not self.tray.icon:
@@ -59,16 +65,20 @@ class Preferences:
             self.cfg["tray"] = True
             self.save()
         if not self.tray.icon.visible:
-            icon = self.tray.icon
-            self.root.after(
-                500, lambda: self.toggle_hidden() if self.tray.icon is icon and icon.visible else None
-            )
+            self.hide_deadline = time.monotonic() + 3
         else:
-            self.hidden = not self.hidden
+            self.hidden = True
             self.visibility()
+
+    def reveal(self):
+        self.hide_deadline = 0
+        self.hidden = self.full_hidden = False
+        self.full_override = self.in_full
+        self.visibility()
 
     def visibility(self):
         if self.hidden or self.full_hidden:
+            self.hide_tip()
             self.root.withdraw()
         else:
             self.root.deiconify()
@@ -80,16 +90,25 @@ class Preferences:
             self.hidden
             or self.full_hidden
             or self.cfg["quiet"]
+            or time.monotonic() < self.quiet_until
             or (self.in_full and self.cfg["fullscreen"])
         )
 
+    def ordinary_allowed(self):
+        return not (self.silent() or self.snooze or self.tip_priority or time.monotonic() < self.next_ordinary)
+
     def notify_news(self, new):
-        if self.silent():
-            return
+        if not self.ordinary_allowed():
+            return False
+        played = False
         if "资讯" not in self.cfg["muted_tip"]:
-            self.bubble("小满读报 · " + new["source"], new["title"], {"news_id": new["id"]})
+            played = self.bubble("小满读报 · " + new["source"], new["title"], {"news_id": new["id"]})
         if self.cfg["sound"] and "资讯" not in self.cfg["muted_sound"]:
             winsound.MessageBeep()
+            played = True
+        if played:
+            self.next_ordinary = time.monotonic() + 90
+        return played
 
     def desktop_poll(self, now):
         while not self.commands.empty():
@@ -100,13 +119,22 @@ class Preferences:
             if cmd == "toggle":
                 self.toggle_hidden()
             else:
-                self.hidden = False
-                self.visibility()
+                self.reveal()
                 (self.open_center if cmd == "center" else self.open_options)()
+        if self.hide_deadline:
+            if self.tray.icon and self.tray.icon.visible:
+                self.hide_deadline = 0
+                self.hidden = True
+                self.visibility()
+            elif now >= self.hide_deadline:
+                self.hide_deadline = 0
+                self.bubble("小满 · 系统托盘", "托盘暂未就绪，已保留桌面显示", manual=True)
         if now >= self.full_check:
             self.full_check = now + 1.5
             self.in_full = fullscreen() if self.cfg["fullscreen"] or self.cfg["hide_full"] else False
-            hide = self.in_full and self.cfg["hide_full"]
+            if not self.in_full:
+                self.full_override = False
+            hide = self.in_full and self.cfg["hide_full"] and not self.full_override
             if hide != self.full_hidden:
                 self.full_hidden = hide
                 self.visibility()
@@ -127,6 +155,8 @@ class Preferences:
                 and not self.target
                 and not self.error
                 and not self.snooze
+                and self.cfg["ordinary_alerts"]
+                and self.ordinary_allowed()
             ):
                 self.life.row["birthday"] = True
                 self.activity.play("heart", now, 4)
@@ -201,6 +231,7 @@ class Preferences:
             ("roaming", "允许自由活动"),
             ("privacy", "隐藏金额和提醒正文"),
             ("hide_full", "全屏应用运行时隐藏桌宠"),
+            ("hover_summary", "鼠标悬停时自动显示摘要"),
         ):
             check(basic, k, title)
         row = line(basic)
@@ -231,6 +262,7 @@ class Preferences:
             ("quiet", "手动免打扰"),
             ("fullscreen", "全屏时免打扰"),
             ("sound", "开启提醒声音"),
+            ("ordinary_alerts", "普通行情消息也提醒"),
         ):
             check(alerts, k, label)
         grid = line(alerts)
@@ -240,7 +272,7 @@ class Preferences:
             for j, (k, title) in enumerate((("muted_sound", "声音"), ("muted_tip", "气泡")), 1):
                 v = groups[k, key] = tk.BooleanVar(w, key not in self.cfg[k])
                 tk.Checkbutton(grid, text=title, bg=PAPER, variable=v).grid(row=i, column=j, padx=13)
-        text(alerts, "免打扰仍保留消息和待确认状态。资讯另需开启订阅提示。")
+        text(alerts, "默认仅提示止盈止损。普通提醒最多每 90 秒一次，消息照常入库。")
         status = tk.StringVar(w)
         text(network, "连接与消息同步", True)
         tk.Label(
@@ -316,8 +348,7 @@ class Preferences:
             if self.cfg["tray"]:
                 self.enable_tray()
             else:
-                self.hidden = False
-                self.visibility()
+                self.reveal()
                 self.tray.stop()
             self.hide_tip()
             self.close("detail")

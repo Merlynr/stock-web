@@ -56,17 +56,19 @@ class Activity:
         self.next_idle = now + 10
         self.until = now
 
-    def choose(self, now, mode, *, roaming, snooze, busy, held, paused, companion=""):
+    def choose(self, now, mode, *, roaming, snooze, busy, held, paused, companion="", preview=""):
+        if held:
+            return "lift"
         if mode == "bell":
             if self.action == "coins" and now < self.until:
                 return "coins"
             if self.action:
                 self.cancel(now)
             return "bell"
+        if preview:
+            return preview
         if snooze:
             return "nap"
-        if held:
-            return "lift"
         if busy or now < self.scan_until:
             return "scan"
         if now < self.until:
@@ -74,7 +76,7 @@ class Activity:
                 return self.action
             if self.action == "paper" and mode in ("idle", "nap"):
                 return "paper"
-        if mode in ("idle", "nap", "offline") and companion:
+        if not paused and mode in ("idle", "nap", "offline") and companion:
             return companion
         if mode == "offline":
             return mode
