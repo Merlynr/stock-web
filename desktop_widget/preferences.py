@@ -171,8 +171,12 @@ class Preferences:
         w = self.window("journal", "小满 · 陪伴日记", 510, 445)
         top = tk.StringVar(w)
         awards = tk.StringVar(w)
-        text(w, "小满的成长手帐   ·   5 月 20 日生日", True)
-        text(w, "计划打卡仅记录你已完成自己的计划，不执行交易。\n每分钟 +1 经验（每天最多 180），前 3 次摸头各 +2。")
+        text(w, "小满成长树   ·   经验、亲密度与每日计划", True)
+        plan = tk.StringVar(w)
+        entry = tk.Entry(w, textvariable=plan, font=(FONT, 10))
+        entry.pack(fill="x", padx=14, pady=4)
+        entry.insert(0, "例如：收盘复盘")
+        text(w, "计划打卡只记录你已完成的计划，每项每日 +5 经验，不执行交易。")
         for var in (top, awards):
             tk.Label(w, textvariable=var, bg=PAPER, fg=GREEN, font=(FONT, 10)).pack(pady=4)
         row = tk.Frame(w, bg=PAPER)
@@ -194,9 +198,16 @@ class Preferences:
             box.insert("end", self.life.diary(self.buddy.routine.buckets, LABELS))
             box.configure(state="disabled")
 
+        def check_plan():
+            name = plan.get().strip()
+            if name and name != "例如：收盘复盘":
+                self.life.record("plan:" + name[:32])
+                self.save()
+            refresh()
+
         for label, fn in [
             ("今日已复盘", lambda: refresh("review")),
-            ("今日计划打卡", lambda: refresh("plan")),
+            ("打卡计划", check_plan),
             ("刷新", refresh),
         ]:
             button(row, label, fn).pack(side="left", padx=4)
@@ -340,7 +351,8 @@ class Preferences:
             button(row, title, fn).pack(side="left", padx=4)
         text(network, "长时间离线或服务重置时可能无法补齐历史消息。")
         text(version, "小满  ·  Windows x64  ·  " + VERSION, True)
-        check(version, "updates", "每天自动检查并下载签名更新，安装前确认")
+        check(version, "updates", "每天自动检查更新")
+        check(version, "auto_install", "自动安装签名正式版并重启（无需确认）")
         check(version, "preview_updates", "接收测试版更新（保存后生效）")
         check(version, "server_updates", "改用自建股票服务检查更新（保存后生效）")
         update_status = tk.StringVar(w)

@@ -17,9 +17,9 @@ from pathlib import Path
 from tkinter import messagebox
 from urllib import error, parse, request
 
-from pet_data import NoRedirect
+from pet_data import NoRedirect, data_path
 
-VERSION = "2.1.6"
+VERSION = "2.1.7"
 RELEASES = "https://github.com/Merlynr/stock-web/releases"
 ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 PUBLIC = "79e5c6528127e6c17e42e67b10a9bdec44d42c212ab38027e316c89f8f8570ec"
@@ -191,6 +191,11 @@ def stage(meta, body):
         raise ValueError("仅便携版可更新")
     work = Path(tempfile.mkdtemp(prefix=".xm-update-", dir=current.parent))
     try:
+        data = data_path()
+        if data.exists():
+            shutil.copy2(data, data.with_suffix(".json.pre-update"))
+        if data.with_suffix(".json.bak").exists():
+            shutil.copy2(data.with_suffix(".json.bak"), data.with_suffix(".json.pre-update.bak"))
         (work / "manifest").write_text(json.dumps(meta), encoding="utf8")
         (work / "candidate").write_bytes(body)
         shutil.copyfile(current, work / "installer.exe")
@@ -367,9 +372,10 @@ class Updater:
             return
         meta, body = result
         self.status = f"已验证新版 {meta['version']}"
-        if messagebox.askyesno(
+        install_now = app.cfg.get("auto_install", False) or messagebox.askyesno(
             "小满更新", self.status + "，立即安装并重启小满？", parent=app.options or app.root
-        ):
+        )
+        if install_now:
             try:
                 app.store.save()
                 stage(meta, body)

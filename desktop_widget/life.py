@@ -32,7 +32,16 @@ class Life:
         self.row = self.days[self.today]
 
     def record(self, event):
-        if event == "minute" and self.row["minutes"] < 180:
+        if event.startswith("plan:"):
+            plans = self.data.setdefault("plans", {})
+            name = event[5:]
+            today = self.today
+            history = plans.setdefault(name, [])
+            if today not in history:
+                history.append(today)
+                self.data["xp"] = self.data.get("xp", 0) + 5
+            self.row.setdefault("plans", {})[name] = True
+        elif event == "minute" and self.row["minutes"] < 180:
             self.data["xp"] = self.data.get("xp", 0) + 1
         elif event == "pet" and self.row["pets"] < 3:
             self.data["xp"] = self.data.get("xp", 0) + 2
@@ -93,6 +102,8 @@ class Life:
             if row.get("review"):
                 lines.append("收盘复盘完成。")
             if row.get("plan"):
-                lines.append("今日计划已执行。")
+                lines.append("今日计划已打卡。")
+            if row.get("plans"):
+                lines.append("计划打卡：" + "、".join(row["plans"]) + "。")
             lines.append("")
         return "\n".join(lines)
