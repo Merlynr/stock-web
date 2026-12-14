@@ -66,6 +66,7 @@ class Life:
             self.gain("陪伴力", 1, daily_cap=180)
         elif event == "pet" and self.row["pets"] < 3:
             self.data["xp"] = self.data.get("xp", 0) + 2
+            self.gain("陪伴力", 2, daily_cap=6)
         if event == "pet":
             self.row["pets"] += 1
         elif event == "minute":
@@ -74,6 +75,9 @@ class Life:
             if not self.row.get(event):
                 self.row[event] = True
                 self.data[event] = self.data.get(event, 0) + 1
+                if event == "review":
+                    self.gain("自律力", 3, daily_cap=30)
+                    self.data["xp"] = self.data.get("xp", 0) + 3
 
     def gain(self, branch, points, daily_cap):
         branches = self.data.setdefault("branches", {})

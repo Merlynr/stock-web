@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from buddy import FONT, GREEN, PAPER, button, text
 from companion import LABELS
-from life import OUTFITS, Life
+from life import MILESTONES, OUTFITS, TREE, Life
 from sounds import chime
 from pet_data import DEFAULT, Mood
 from shell_ui import fullscreen, startup
@@ -168,52 +168,92 @@ class Preferences:
             self.updater.poll(self, now)
 
     def open_diary(self):
-        w = self.window("journal", "小满 · 成长树与陪伴日记", 560, 560)
-        top = tk.StringVar(w)
-        awards = tk.StringVar(w)
-        text(w, "小满成长树   ·   经验、亲密度与每日计划", True)
-        route = tk.StringVar(w, "成长主题会按持续识别到的前台活动自动切换")
-        tk.Label(w, textvariable=route, bg=PAPER, fg=GREEN, font=(FONT, 9)).pack(anchor="w", padx=14, pady=3)
-        plan = tk.StringVar(w)
-        entry = tk.Entry(w, textvariable=plan, font=(FONT, 10))
-        entry.pack(fill="x", padx=14, pady=4)
-        entry.insert(0, "例如：收盘复盘")
-        text(w, "每5分钟专注活动 +1 枝干经验（每日每枝30）；每分钟陪伴 +1 总经验；计划打卡 +5。成长节点会解锁路线装扮。")
-        for var in (top, awards):
-            tk.Label(w, textvariable=var, bg=PAPER, fg=GREEN, font=(FONT, 10)).pack(pady=4)
-        row = tk.Frame(w, bg=PAPER)
-        row.pack(pady=6)
-        box = tk.Text(
-            w, wrap="word", bg="#fffdf7", fg="#512e25", relief="flat", font=(FONT, 10), padx=12, pady=12
-        )
-        box.pack(fill="both", expand=True, padx=15, pady=10)
+        w = self.window("journal", "小满 · 成长树与日记", 560, 600)
+        w.minsize(500, 520)
+        text(w, "成长树", True).pack(anchor="w", padx=14, pady=(10, 2))
+        route = tk.StringVar(w)
+        tk.Label(w, textvariable=route, bg=PAPER, fg=GREEN, font=(FONT, 9)).pack(anchor="w", padx=14)
+        stats = tk.StringVar(w)
+        tk.Label(w, textvariable=stats, bg=PAPER, fg=INK, font=(FONT, 10)).pack(anchor="w", padx=14, pady=4)
+        total_bar = ttk.Progressbar(w, maximum=60, mode="determinate")
+        total_bar.pack(fill="x", padx=14, pady=(0, 5))
+        affinity = tk.StringVar(w)
+        tk.Label(w, textvariable=affinity, bg=PAPER, fg=GREEN, font=(FONT, 9)).pack(anchor="w", padx=14)
+
+        planrow = tk.Frame(w, bg=PAPER)
+        planrow.pack(fill="x", padx=12, pady=7)
+        plan = tk.Entry(planrow, font=(FONT, 10))
+        plan.insert(0, "输入已完成的计划，例如：收盘复盘")
+        plan.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        tree = tk.LabelFrame(w, text="技能分支与路线奖励", bg=PAPER, fg=INK, font=(FONT, 9), padx=8, pady=4)
+        tree.pack(fill="x", padx=12, pady=4)
+        branch_vars = {}
+        for name in TREE:
+            row = tk.Frame(tree, bg=PAPER)
+            row.pack(fill="x", pady=1)
+            tk.Label(row, text=name, width=8, anchor="w", bg=PAPER, fg=INK, font=(FONT, 9)).pack(side="left")
+            var = branch_vars[name] = tk.StringVar(w)
+            tk.Label(row, textvariable=var, width=24, anchor="w", bg=PAPER, fg=GREEN, font=(FONT, 9)).pack(side="left")
+            bar = ttk.Progressbar(row, maximum=40, mode="determinate", length=115)
+            bar.pack(side="right", padx=3)
+            branch_vars[name + "_bar"] = bar
+        career_text = tk.StringVar(w)
+        tk.Label(tree, textvariable=career_text, bg=PAPER, fg=GREEN, font=(FONT, 9), justify="left").pack(anchor="w", pady=(3, 0))
+        streak = tk.StringVar(w)
+        tk.Label(w, textvariable=streak, bg=PAPER, fg=GREEN, font=(FONT, 9)).pack(anchor="w", padx=14, pady=2)
+
+        actions = tk.Frame(w, bg=PAPER)
+        actions.pack(pady=5)
+        diary_frame = tk.Frame(w, bg=PAPER)
+        diary_frame.pack(fill="both", expand=True, padx=12, pady=(3, 10))
+        scrollbar = tk.Scrollbar(diary_frame)
+        scrollbar.pack(side="right", fill="y")
+        diary = tk.Text(diary_frame, wrap="word", bg="#fffdf7", fg="#512e25", relief="flat",
+                        font=(FONT, 9), padx=10, pady=8, yscrollcommand=scrollbar.set)
+        scrollbar.configure(command=diary.yview)
+        diary.pack(fill="both", expand=True)
 
         def refresh(event=None):
             if event:
                 self.life.record(event)
                 self.save()
-            a, b = self.life.describe(self.mode)
-            route.set("当前成长主题 · " + self.life.data.get("career", "程序员") + "（随前台活动自动切换）")
-            top.set(a)
-            awards.set("成就  ·  " + b)
-            box.configure(state="normal")
-            box.delete("1.0", "end")
-            box.insert("end", self.life.tree() + "\n\n" + self.life.diary(self.buddy.routine.buckets, LABELS))
-            box.configure(state="disabled")
+            xp = self.life.data.get("xp", 0)
+            stats.set(f"Lv.{1 + xp // 60}   ·   总经验 {xp}   ·   下一级 {xp % 60}/60   ·   陪伴 {self.life.data.get('visits', 0)} 天")
+            total_bar["value"] = xp % 60
+            route_name = self.life.data.get("career", "程序员")
+            route.set(f"当前主题  {route_name}  ·  根据持续识别的前台活动自动切换")
+            score, visits, pets, mins = self.life.affinity_breakdown()
+            affinity.set(f"亲密度 {score}/100   ·   陪伴天数 {visits}   ·   摸头 {pets}   ·   陪伴时长 {mins}")
+            branches = self.life.data.setdefault("branches", {})
+            for name in TREE:
+                value = branches.get(name, 0)
+                stage = max((label for threshold, label in MILESTONES if value >= threshold), default="种子")
+                next_node = next((threshold for threshold, _ in MILESTONES if threshold > value), None)
+                branch_vars[name].set(f"{value} XP · {stage}" + (f" · 下节点 {next_node}" if next_node else " · 满级"))
+                branch_vars[name + "_bar"]["value"] = value % 40
+            cxp = self.life.data.setdefault("career_xp", {}).get(route_name, 0)
+            rewards = ((10, "程序员眼镜"), (40, "机械键盘")) if route_name == "程序员" else ((10, "学者眼镜"), (40, "学士帽"))
+            career_text.set(f"路线经验 {cxp} XP    " + "   ·   ".join(f"{item} {'已解锁' if cxp >= need else f'{need} XP解锁'}" for need, item in rewards))
+            streaks = self.life.data.get("streaks", {})
+            streak.set("连续计划  " + ("  ·  ".join(f"{name} {days}天" for name, days in sorted(streaks.items())) if streaks else "尚无记录"))
+            awards = self.life.describe(self.mode)[1]
+            diary.configure(state="normal")
+            diary.delete("1.0", "end")
+            diary.insert("end", "成就  ·  " + awards + "\n\n" + self.life.diary(self.buddy.routine.buckets, LABELS))
+            diary.configure(state="disabled")
 
         def check_plan():
             name = plan.get().strip()
-            if name and name != "例如：收盘复盘":
+            if name and name != "输入已完成的计划，例如：收盘复盘":
                 self.life.record("plan:" + name[:32])
                 self.save()
+                plan.delete(0, "end")
             refresh()
 
-        for label, fn in [
-            ("今日已复盘", lambda: refresh("review")),
-            ("打卡计划", check_plan),
-            ("刷新", refresh),
-        ]:
-            button(row, label, fn).pack(side="left", padx=4)
+        button(planrow, "计划打卡 +5 XP", check_plan).pack(side="right")
+        for label, fn in (("今日已复盘", lambda: refresh("review")), ("刷新", refresh)):
+            button(actions, label, fn).pack(side="left", padx=4)
         refresh()
 
     def export_data(self):
