@@ -17,7 +17,7 @@ Windows x64 便携版。将 dist 里的 Xiaoman.exe 和 Xiaoman.json 放在同�
 - **行情**。可设置组合浮盈变化、自选和上证跌幅、确认次数，以及盘中和休市轮询秒数。恢复默认值后点保存。服务端的触价、接近止盈止损及行业预警规则独立运行。
 - **消息通知**。按持仓、自选、大盘、推荐、异动、简报、资讯七类控制声音和气泡。手动或全屏免打扰时停止声音与气泡，保留消息和待确认状态。资讯仍需先开启订阅提示。全屏识别只比较窗口边界，不读取标题或正文。
 - **连接诊断**。测试当前配置并显示检测时间、同步状态和重试时间。失败时逐次延长重试间隔，默认最多 15 分钟。403 表示访问被拒，请同时核对站点策略与令牌授权。诊断不显示密钥。
-- **版本更新**。默认关闭自动检查。开启后每次启动约一分钟后检查，持续运行时每 24 小时检查一次。从 v2.1.3 起默认检查 [GitHub Releases](https://github.com/Merlynr/stock-web/releases/latest)，不携带股票服务令牌。检查时先验证 latest.json，发现新版后从相应版本标签下载 Xiaoman.exe。仅允许跳转到指定的 GitHub HTTPS 下载域名。若自行托管更新，可勾选「改用自建股票服务检查更新」并保存，此模式仅向配置的 HTTPS 服务发送令牌并拒绝跳转。核对内置公钥签名、版本和文件摘要，用户确认后更新。安装在同目录临时备份，若新版 30 秒内未报告就绪，尝试恢复旧程序和配置。安装期间不要手动运行第二份程序。
+- **版本更新**。默认关闭自动检查。开启后每次启动约一分钟后检查，持续运行时每 24 小时检查一次。从 v2.1.3 起默认检查 [GitHub Releases](https://github.com/Merlynr/stock-web/releases/latest)，不携带股票服务令牌。检查时先验证 latest.json，发现新版后从相应版本标签下载 Xiaoman.exe。仅允许跳转到指定的 GitHub HTTPS 下载域名。若自行托管更新，可勾选「改用自建股票服务检查更新」并保存，此模式仅向配置的 HTTPS 服务发送令牌并拒绝跳转。核对内置公钥签名、版本和文件摘要，开启「自动升级正式版」后，无需逐次确认，安装会等待免打扰结束、编辑窗口关闭及待确认风险提醒处理完。未开启时由用户确认更新。测试版始终要求手动确认。仅开启自动安装不会开启每日检查，需同时勾选「每天自动检查并下载签名更新」。检查失败会在 2、4、8 分钟等间隔重试，最长一小时。安装在同目录临时备份，若新版 30 秒内未报告就绪，尝试恢复旧程序和配置。安装期间不要手动运行第二份程序。
 
 ### 离线补发
 
@@ -108,6 +108,10 @@ Windows x64 便携版。将 dist 里的 Xiaoman.exe 和 Xiaoman.json 放在同�
 
 开发机使用 Python 3.13 x64，安装 Pillow 13.0.0、PyInstaller 6.22.3、pystray 0.19.5 和 cryptography 51.0.1，执行 python desktop_widget/build_pet.py 。构建不会覆盖已有 Xiaoman.json。分发请使用全新配置，切勿分发个人已用的配置。预览小满.bat 只用于开发阶段的模拟动作。
 
+### v2.2.5 自动升级
+
+后台按所选通道下载并验签，已下载版本会保留在本次运行中等待安装，不会因点击取消而重复下载。自动安装仅选择正式通道，源或通道改变会取消旧结果。免打扰、编辑窗口和待确认风险提醒处理完后继续自动安装。安装前同时备份主配置和 .json.bak，新版未按时就绪会一起恢复。文件夹需有写权限。进程退出前会保存当前数据，升级不会清空成长经验、网站规则、认证或已读状态。
+
 ### 发布签名更新
 
 1. 在原发布账户修改 updater.py 的 VERSION 并完成测试、打包。使用同一个发布账户运行 python desktop_widget/sign_release.py desktop_widget/dist/Xiaoman.exe 发布目录 生成 xiaoman-release 子目录。
@@ -120,7 +124,7 @@ Windows x64 便携版。将 dist 里的 Xiaoman.exe 和 Xiaoman.json 放在同�
 
 设置中的「接收测试版更新」保存后生效。关闭时仍会显示较新测试版的手动下载入口。打开时将测试版纳入版本比较，有签名安装包才会进入自动下载和安装确认。发行日志显示在版本更新页，可滚动查看。自建服务继续使用原有签名清单接口。
 
-`.github/workflows/xiaoman-release.yml` 在推送与客户端 VERSION 一致的 `v*.*.*` 标签时运行 Windows 测试并发布测试版，也可手动触发。发布正式版时手动运行并取消 prerelease。发行版已存在时工作流拒绝覆盖，请递增 VERSION、更新 RELEASE_NOTES.md 后发布。GitHub 的 Latest 保留正式版本，测试版显示在全部发行版列表中。
+`.github/workflows/xiaoman-release.yml` 在推送与客户端 VERSION 一致的 `v*.*.*` 标签时运行 Windows 测试并发布签名正式版，也可手动触发并选择 prerelease 发布测试版。正式版必须配置与内置公钥匹配的 XIAOMAN_SIGNING_KEY。发行版已存在时工作流拒绝覆盖，请递增 VERSION、更新 RELEASE_NOTES.md 后发布。GitHub 的 Latest 保留正式版本，测试版显示在全部发行版列表中。
 
 一次性配置仓库 Actions Secret `XIAOMAN_SIGNING_KEY`，值为原 Ed25519 私钥的 32 字节十六进制。必须与 updater.py 中 PUBLIC 对应，签名脚本会验证匹配关系。原私钥保存在原 Windows 发布账户的 `%LOCALAPPDATA%/XiaomanPublisher/signing.dpapi`。可在原发布机的仓库根目录运行下列命令，将解密结果直接交给 GitHub CLI，无需输出或保存明文文件。须先安装 cryptography 并使用有 Secrets 写权限的 gh 登录。
 

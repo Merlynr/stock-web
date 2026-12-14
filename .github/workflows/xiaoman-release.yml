@@ -18,7 +18,7 @@ jobs:
     runs-on: windows-latest
     env:
       PYTHONPATH: desktop_widget
-      PREVIEW: ${{ github.event_name != 'workflow_dispatch' || inputs.prerelease }}
+      PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

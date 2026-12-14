@@ -19,7 +19,7 @@ from urllib import error, parse, request
 
 from pet_data import NoRedirect, data_path
 
-VERSION = "2.2.4"
+VERSION = "2.2.5"
 RELEASES = "https://github.com/Merlynr/stock-web/releases"
 ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 PUBLIC = "79e5c6528127e6c17e42e67b10a9bdec44d42c212ab38027e316c89f8f8570ec"
@@ -77,9 +77,12 @@ def read_asset(opener, url, limit, headers):
 
 def discover(include_preview=False):
     """Discover releases without sending service credentials or executing release content."""
-    raw = read_asset(request.build_opener(NoRedirect()),
-                     "https://api.github.com/repos/Merlynr/stock-web/releases?per_page=100",
-                     2 * 1024 * 1024, {"Accept": "application/vnd.github+json"})
+    raw = read_asset(
+        request.build_opener(NoRedirect()),
+        "https://api.github.com/repos/Merlynr/stock-web/releases?per_page=100",
+        2 * 1024 * 1024,
+        {"Accept": "application/vnd.github+json"},
+    )
     rows = json.loads(raw)
     if not isinstance(rows, list):
         raise UpdateError("发行列表格式无效。")
@@ -96,14 +99,23 @@ def discover(include_preview=False):
         if tag != "v" + v:
             continue
         names = {a.get("name") for a in row.get("assets", []) if isinstance(a, dict)}
-        releases.append(dict(version=v, order=order, preview=bool(row.get("prerelease")),
-                             notes=str(row.get("body") or "暂无更新日志")[:20000],
-                             url=RELEASES + "/tag/" + tag,
-                             signed={"latest.json", EXE} <= names))
+        releases.append(
+            dict(
+                version=v,
+                order=order,
+                preview=bool(row.get("prerelease")),
+                notes=str(row.get("body") or "暂无更新日志")[:20000],
+                url=RELEASES + "/tag/" + tag,
+                signed={"latest.json", EXE} <= names,
+            )
+        )
     candidates = [r for r in releases if include_preview or not r["preview"]]
     chosen = max(candidates, key=lambda r: r["order"], default=None)
-    preview = max((r for r in releases if r["preview"] and r["order"] > version(VERSION)),
-                  key=lambda r: r["order"], default=None)
+    preview = max(
+        (r for r in releases if r["preview"] and r["order"] > version(VERSION)),
+        key=lambda r: r["order"],
+        default=None,
+    )
     return dict(release=chosen, preview=preview)
 
 
@@ -122,7 +134,9 @@ def download(server=None, auth=None, release_version=None):
     headers = {}
     if server is None:
         opener = request.build_opener(AssetRedirect())
-        base = RELEASES + ("/download/v" + release_version + "/" if release_version else "/latest/download/")
+        base = RELEASES + (
+            "/download/v" + release_version + "/" if release_version else "/latest/download/"
+        )
     else:
         if not server.startswith("https://"):
             raise UpdateError("自建更新服务需要 HTTPS。")
@@ -183,7 +197,7 @@ def launch(path, *args):
     )
 
 
-def stage(meta, body):
+def stage(meta, body, config=None):
     if not verify(meta, body):
         raise ValueError("无新版本")
     current = Path(sys.executable)
@@ -191,11 +205,8 @@ def stage(meta, body):
         raise ValueError("仅便携版可更新")
     work = Path(tempfile.mkdtemp(prefix=".xm-update-", dir=current.parent))
     try:
-        data = data_path()
-        if data.exists():
-            shutil.copy2(data, data.with_suffix(".json.pre-update"))
-        if data.with_suffix(".json.bak").exists():
-            shutil.copy2(data.with_suffix(".json.bak"), data.with_suffix(".json.pre-update.bak"))
+        data = Path(config or data_path()).resolve()
+        (work / "context").write_text(json.dumps({"config": str(data)}), encoding="utf8")
         (work / "manifest").write_text(json.dumps(meta), encoding="utf8")
         (work / "candidate").write_bytes(body)
         shutil.copyfile(current, work / "installer.exe")
@@ -207,8 +218,13 @@ def stage(meta, body):
 
 def swap(work):
     target = work.parent / EXE
-    from pet_data import data_path
-    cfg = data_path() if data_path().exists() else target.with_suffix(".json")
+    context = work / "context"
+    cfg = (
+        Path(json.loads(context.read_text(encoding="utf8"))["config"])
+        if context.exists()
+        else target.with_suffix(".json")
+    )
+    cfg_backup = cfg.with_suffix(".json.bak")
     backup = work / "previous"
     meta = json.loads((work / "manifest").read_text(encoding="utf8"))
     candidate = work / "candidate"
@@ -216,6 +232,13 @@ def swap(work):
         raise ValueError("版本无效")
     if backup.exists():
         raise ValueError("更新目录已使用")
+    # Finish all snapshots before changing the executable, so failed backup writes
+    # cannot remove or overwrite an original configuration.
+    if cfg.exists():
+        shutil.copyfile(cfg, work / "settings.tmp")
+        (work / "settings.tmp").replace(work / "settings")
+    if cfg_backup.exists():
+        shutil.copyfile(cfg_backup, work / "settings.bak")
     # On Windows the one-file bootloader keeps the running EXE locked.
     for _ in range(150):
         try:
@@ -227,9 +250,6 @@ def swap(work):
         raise TimeoutError("仍在运行")
     child = None
     try:
-        if cfg.exists():
-            shutil.copyfile(cfg, work / "settings.tmp")
-            (work / "settings.tmp").rename(work / "settings")
         candidate.rename(target)
         child = launch(target, "--updated", work.name)
         for _ in range(150):
@@ -256,6 +276,12 @@ def swap(work):
         os.replace(backup, target)
         if (work / "settings").exists():
             os.replace(work / "settings", cfg)
+        else:
+            cfg.unlink(missing_ok=True)
+        if (work / "settings.bak").exists():
+            os.replace(work / "settings.bak", cfg_backup)
+        else:
+            cfg_backup.unlink(missing_ok=True)
         launch(target, "--restored", work.name)
         return False
 
@@ -288,7 +314,16 @@ def started(app):
     def cleanup(n=0):
         try:
             (work / "installer.exe").unlink(missing_ok=True)
-            for name in ("ready", "manifest", "candidate", "previous", "settings", "settings.tmp"):
+            for name in (
+                "ready",
+                "manifest",
+                "candidate",
+                "previous",
+                "settings",
+                "settings.tmp",
+                "settings.bak",
+                "context",
+            ):
                 (work / name).unlink(missing_ok=True)
             work.rmdir()
         except OSError:
@@ -310,9 +345,14 @@ class Updater:
         self.release_url = RELEASES
         self.results = queue.Queue()
         self.next = time.monotonic() + 60
+        self.pending = None
+        self.retry = 0
 
     def check(self, app, automatic=False):
         if self.busy:
+            return
+        if self.pending:
+            self.try_install(app, automatic)
             return
         self.busy = True
         self.next = time.monotonic() + 86400
@@ -321,7 +361,10 @@ class Updater:
         self.status = f"正在检查 {source} 签名版本…"
         args = (app.cfg["server"], list(app.store.auth)) if custom else ()
         gen = app.generation
-        preview = app.cfg.get("preview_updates", False)
+        # Unattended installation is always restricted to the stable channel.
+        preview = app.cfg.get("preview_updates", False) and not (
+            automatic and app.cfg.get("auto_install", False)
+        )
 
         def run():
             try:
@@ -333,20 +376,34 @@ class Updater:
         threading.Thread(target=run, daemon=True).start()
 
     def poll(self, app, now):
+        if self.pending:
+            self.try_install(app, automatic=True)
+            if getattr(app, "closing", False):
+                return
         if app.cfg["updates"] and now >= self.next:
             self.check(app, True)
-        if self.results.empty() or app.silent() and not app.options:
+        if self.results.empty():
             return
         gen, automatic, custom, preview, result = self.results.get_nowait()
         self.busy = False
         if (
             custom != app.cfg["server_updates"]
-            or (not custom and preview != app.cfg.get("preview_updates", False))
+            or (
+                not custom
+                and preview
+                != (
+                    app.cfg.get("preview_updates", False)
+                    and not (automatic and app.cfg.get("auto_install", False))
+                )
+            )
             or (custom and gen != app.generation)
             or (automatic and not app.cfg["updates"])
         ):
             self.status = "检查已取消"
             return
+        preview_package = False
+        if not isinstance(result, str):
+            self.retry = 0
         if isinstance(result, dict):
             chosen, available = result["release"], result["preview"]
             self.notes = chosen["notes"] if chosen else "暂无正式发行版"
@@ -356,7 +413,8 @@ class Updater:
                 kind = "测试版" if chosen["preview"] else "正式版"
                 newer = chosen["order"] > version(VERSION)
                 self.status = f"最新{kind} {chosen['version']} · " + (
-                    "发现新版本" if newer else "当前版本已是最新或更新")
+                    "发现新版本" if newer else "当前版本已是最新或更新"
+                )
                 if newer and not chosen["signed"]:
                     self.status += " · 请打开发行页手动下载"
             if available and (not chosen or available["order"] > chosen["order"]):
@@ -365,21 +423,59 @@ class Updater:
                 self.notes += "\n\n测试版 " + available["version"] + "\n" + available["notes"]
             if not result["package"]:
                 return
+            preview_package = bool(chosen and chosen["preview"])
             result = result["package"]
         if isinstance(result, str) or not result:
             source = "自建服务" if custom else "GitHub"
             self.status = source + " · " + (result or "当前已是最新版本")
+            if isinstance(result, str):
+                self.retry += 1
+                delay = min(3600, 60 * 2 ** min(self.retry, 6))
+                self.next = now + delay
+                self.status += f" · {delay // 60} 分钟后重试"
             return
         meta, body = result
+        self.pending = (meta, body, custom, preview_package)
         self.status = f"已验证新版 {meta['version']}"
-        install_now = app.cfg.get("auto_install", False) or messagebox.askyesno(
-            "小满更新", self.status + "，立即安装并重启小满？", parent=app.options or app.root
-        )
-        if install_now:
-            try:
-                app.store.save()
-                stage(meta, body)
-            except Exception:
-                self.status = "无法安装，请使用可写目录内的 Xiaoman.exe"
-                return
-            app.exit()
+        self.try_install(app, automatic)
+
+    def try_install(self, app, automatic=True):
+        if not self.pending:
+            return
+        meta, body, custom, preview = self.pending
+        if custom != app.cfg["server_updates"] or (preview and not app.cfg.get("preview_updates")):
+            self.pending = None
+            self.status = "更新源或通道已改变，请重新检查"
+            return
+        unattended = app.cfg.get("auto_install", False) and not preview
+        if automatic and not unattended:
+            self.status = f"新版 {meta['version']} 已下载验签，点击检查更新安装"
+            return
+        editing = any(getattr(app, k, None) for k in ("settings", "options", "studio", "detail", "journal"))
+        risks = bool(app.store.pending()) if hasattr(app.store, "pending") else False
+        if (
+            app.silent()
+            or getattr(app, "pressed", False)
+            or risks
+            or (unattended and automatic and editing)
+        ):
+            self.status = f"新版 {meta['version']} 已就绪，等待结束免打扰、操作窗口或待确认提醒"
+            return
+        if not unattended and not messagebox.askyesno(
+            "小满更新",
+            f"已验证新版 {meta['version']}，立即安装并重启小满？",
+            parent=app.options or app.root,
+        ):
+            self.status = f"已暂缓新版 {meta['version']}，点击检查更新可重新安装"
+            return
+        try:
+            # Preserve the exact Store path and save once before starting the installer.
+            app.store.save()
+            stage(meta, body, app.store.path)
+        except Exception:
+            self.pending = None
+            self.next = time.monotonic() + 3600
+            self.status = "无法安装，请检查程序目录和数据目录写入权限，一小时后重试"
+            return
+        self.pending = None
+        app.exit()
