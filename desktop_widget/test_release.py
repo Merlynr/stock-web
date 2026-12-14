@@ -235,14 +235,14 @@ class Windows(unittest.TestCase):
         def signed(v):
             return dict(version=v, sha256=digest, signature=key.sign(u.payload(v, digest)).hex())
 
-        meta = signed("2.2.0")
+        meta = signed("9.9.9")
         self.assertTrue(u.verify(meta, data))
         with patch.object(u, "read_asset", side_effect=[json.dumps(meta).encode(), data]) as reader:
             self.assertEqual(u.download(), (meta, data))
             first, second = reader.call_args_list
             self.assertEqual(first.args[1], u.RELEASES + "/latest/download/latest.json")
             self.assertEqual(first.args[3], {})
-            self.assertEqual(second.args[1], u.RELEASES + "/download/v2.2.0/Xiaoman.exe")
+            self.assertEqual(second.args[1], u.RELEASES + "/download/v9.9.9/Xiaoman.exe")
             self.assertEqual(second.args[3], {})
         with patch.object(u, "read_asset", return_value=json.dumps(signed("1.0.0")).encode()) as reader:
             self.assertIsNone(u.download("https://example.org", ["test-id", "test-secret"]))
