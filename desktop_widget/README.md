@@ -115,3 +115,17 @@ Windows x64 便携版。将 dist 里的 Xiaoman.exe 和 Xiaoman.json 放在同�
 3. 发布私钥仅保存在发布机 %LOCALAPPDATA% 下的 XiaomanPublisher/signing.dpapi，由当前 Windows 账户保护。公钥内置于客户端。更换发布账户或丢失私钥后需手动分发含新公钥的客户端。此签名用于应用内更新校验，未使用 Windows Authenticode 证书。
 
 后续功能、开发顺序和验收条件见[小满研发计划](ROADMAP.md)。客户端不执行交易。
+
+## v2.1.5 更新与自动发布
+
+设置中的「接收测试版更新」保存后生效。关闭时仍会显示较新测试版的手动下载入口。打开时将测试版纳入版本比较，有签名安装包才会进入自动下载和安装确认。发行日志显示在版本更新页，可滚动查看。自建服务继续使用原有签名清单接口。
+
+`.github/workflows/xiaoman-release.yml` 在推送与客户端 VERSION 一致的 `v*.*.*` 标签时运行 Windows 测试并发布测试版，也可手动触发。发布正式版时手动运行并取消 prerelease。发行版已存在时工作流拒绝覆盖，请递增 VERSION、更新 RELEASE_NOTES.md 后发布。GitHub 的 Latest 保留正式版本，测试版显示在全部发行版列表中。
+
+一次性配置仓库 Actions Secret `XIAOMAN_SIGNING_KEY`，值为原 Ed25519 私钥的 32 字节十六进制。必须与 updater.py 中 PUBLIC 对应，签名脚本会验证匹配关系。原私钥保存在原 Windows 发布账户的 `%LOCALAPPDATA%/XiaomanPublisher/signing.dpapi`。可在原发布机的仓库根目录运行下列命令，将解密结果直接交给 GitHub CLI，无需输出或保存明文文件。须先安装 cryptography 并使用有 Secrets 写权限的 gh 登录。
+
+```powershell
+python desktop_widget/configure_signing.py
+```
+
+缺少私钥时工作流仍可发布手动下载的测试版，并在发行说明标注。正式版发布会停止。此签名用于应用内更新验证，不是 Windows Authenticode 签名。不要生成替代私钥，否则旧客户端无法信任它。旧版客户端需要手动安装一次新版，才能使用测试版选项及日志界面。

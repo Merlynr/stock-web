@@ -19,7 +19,7 @@ from urllib import error, parse, request
 
 from pet_data import NoRedirect
 
-VERSION = "2.1.4"
+VERSION = "2.1.5"
 RELEASES = "https://github.com/Merlynr/stock-web/releases"
 ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 PUBLIC = "79e5c6528127e6c17e42e67b10a9bdec44d42c212ab38027e316c89f8f8570ec"
@@ -75,13 +75,54 @@ def read_asset(opener, url, limit, headers):
         return data
 
 
-def download(server=None, auth=None):
+def discover(include_preview=False):
+    """Discover releases without sending service credentials or executing release content."""
+    raw = read_asset(request.build_opener(NoRedirect()),
+                     "https://api.github.com/repos/Merlynr/stock-web/releases?per_page=100",
+                     2 * 1024 * 1024, {"Accept": "application/vnd.github+json"})
+    rows = json.loads(raw)
+    if not isinstance(rows, list):
+        raise UpdateError("发行列表格式无效。")
+    releases = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("draft"):
+            continue
+        tag = row.get("tag_name", "")
+        try:
+            v = tag.removeprefix("v")
+            order = version(v)
+        except (ValueError, AttributeError):
+            continue
+        if tag != "v" + v:
+            continue
+        names = {a.get("name") for a in row.get("assets", []) if isinstance(a, dict)}
+        releases.append(dict(version=v, order=order, preview=bool(row.get("prerelease")),
+                             notes=str(row.get("body") or "暂无更新日志")[:20000],
+                             url=RELEASES + "/tag/" + tag,
+                             signed={"latest.json", EXE} <= names))
+    candidates = [r for r in releases if include_preview or not r["preview"]]
+    chosen = max(candidates, key=lambda r: r["order"], default=None)
+    preview = max((r for r in releases if r["preview"] and r["order"] > version(VERSION)),
+                  key=lambda r: r["order"], default=None)
+    return dict(release=chosen, preview=preview)
+
+
+def github_check(include_preview=False):
+    info = discover(include_preview)
+    chosen = info["release"]
+    info["package"] = None
+    if chosen and chosen["order"] > version(VERSION) and chosen["signed"]:
+        info["package"] = download(release_version=chosen["version"])
+    return info
+
+
+def download(server=None, auth=None, release_version=None):
     from cryptography.exceptions import InvalidSignature
 
     headers = {}
     if server is None:
         opener = request.build_opener(AssetRedirect())
-        base = RELEASES + "/latest/download/"
+        base = RELEASES + ("/download/v" + release_version + "/" if release_version else "/latest/download/")
     else:
         if not server.startswith("https://"):
             raise UpdateError("自建更新服务需要 HTTPS。")
@@ -94,6 +135,8 @@ def download(server=None, auth=None):
     try:
         meta = json.loads(manifest)
         newer = verify(meta)
+        if release_version and meta["version"] != release_version:
+            raise UpdateError("更新清单版本与发行版不一致。")
     except InvalidSignature as exc:
         raise UpdateError("更新清单签名无效，已停止下载。") from exc
     except (KeyError, TypeError, ValueError) as exc:
@@ -257,6 +300,8 @@ class Updater:
     def __init__(self):
         self.status = "尚未检查"
         self.busy = False
+        self.notes = "检查后显示更新日志"
+        self.release_url = RELEASES
         self.results = queue.Queue()
         self.next = time.monotonic() + 60
 
@@ -270,13 +315,14 @@ class Updater:
         self.status = f"正在检查 {source} 签名版本…"
         args = (app.cfg["server"], list(app.store.auth)) if custom else ()
         gen = app.generation
+        preview = app.cfg.get("preview_updates", False)
 
         def run():
             try:
-                result = download(*args)
+                result = download(*args) if custom else github_check(preview)
             except Exception as exc:
                 result = failure(exc)
-            self.results.put((gen, automatic, custom, result))
+            self.results.put((gen, automatic, custom, preview, result))
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -285,15 +331,35 @@ class Updater:
             self.check(app, True)
         if self.results.empty() or app.silent() and not app.options:
             return
-        gen, automatic, custom, result = self.results.get_nowait()
+        gen, automatic, custom, preview, result = self.results.get_nowait()
         self.busy = False
         if (
             custom != app.cfg["server_updates"]
+            or (not custom and preview != app.cfg.get("preview_updates", False))
             or (custom and gen != app.generation)
             or (automatic and not app.cfg["updates"])
         ):
             self.status = "检查已取消"
             return
+        if isinstance(result, dict):
+            chosen, available = result["release"], result["preview"]
+            self.notes = chosen["notes"] if chosen else "暂无正式发行版"
+            self.release_url = chosen["url"] if chosen else RELEASES
+            self.status = "GitHub · 暂无可用发行版"
+            if chosen:
+                kind = "测试版" if chosen["preview"] else "正式版"
+                newer = chosen["order"] > version(VERSION)
+                self.status = f"最新{kind} {chosen['version']} · " + (
+                    "发现新版本" if newer else "当前版本已是最新或更新")
+                if newer and not chosen["signed"]:
+                    self.status += " · 请打开发行页手动下载"
+            if available and (not chosen or available["order"] > chosen["order"]):
+                self.status += f"；另有测试版 {available['version']} 可手动下载"
+                self.release_url = available["url"]
+                self.notes += "\n\n测试版 " + available["version"] + "\n" + available["notes"]
+            if not result["package"]:
+                return
+            result = result["package"]
         if isinstance(result, str) or not result:
             source = "自建服务" if custom else "GitHub"
             self.status = source + " · " + (result or "当前已是最新版本")

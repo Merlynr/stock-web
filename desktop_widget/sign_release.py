@@ -15,8 +15,12 @@ from updater import EXE, VERSION, payload, verify
 def main():
     exe = Path(sys.argv[1])
     dest = Path(sys.argv[2]) / "xiaoman-release"
-    vault = Path(os.environ["LOCALAPPDATA"]) / "XiaomanPublisher" / "signing.dpapi"
-    key = Ed25519PrivateKey.from_private_bytes(protect(vault.read_bytes(), True))
+    secret = os.environ.get("XIAOMAN_SIGNING_KEY")
+    if secret:
+        key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(secret.strip()))
+    else:
+        vault = Path(os.environ["LOCALAPPDATA"]) / "XiaomanPublisher" / "signing.dpapi"
+        key = Ed25519PrivateKey.from_private_bytes(protect(vault.read_bytes(), True))
     body = exe.read_bytes()
     digest = hashlib.sha256(body).hexdigest()
     sig = key.sign(payload(VERSION, digest)).hex()

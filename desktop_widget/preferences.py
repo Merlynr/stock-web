@@ -1,6 +1,7 @@
 """Settings, tray and diary. All widget operations run on Tk's main loop."""
 
 import time
+import webbrowser
 import tkinter as tk
 import winsound
 from datetime import date
@@ -301,12 +302,20 @@ class Preferences:
         text(network, "长时间离线或服务重置时可能无法补齐历史消息。")
         text(version, "小满  ·  Windows x64  ·  " + VERSION, True)
         check(version, "updates", "每天自动检查并下载签名更新，安装前确认")
+        check(version, "preview_updates", "接收测试版更新（保存后生效）")
         check(version, "server_updates", "改用自建股票服务检查更新（保存后生效）")
         update_status = tk.StringVar(w)
         tk.Label(
             version, textvariable=update_status, bg=PAPER, fg=GREEN, wraplength=420, font=(FONT, 10)
-        ).pack(pady=15)
-        button(version, "检查更新", lambda: self.updater.check(self)).pack()
+        ).pack(pady=5)
+        actions = line(version)
+        button(actions, "检查更新", lambda: self.updater.check(self)).pack(side="left")
+        button(actions, "打开发行页 / 手动下载",
+               lambda: webbrowser.open(self.updater.release_url)).pack(side="left", padx=8)
+        notes = tk.Text(version, height=6, wrap="word", font=(FONT, 9))
+        notes.pack(fill="both", expand=True, padx=12)
+        notes.insert("1.0", self.updater.notes)
+        notes.configure(state="disabled")
         text(version, "默认从 GitHub Releases 获取签名版本，不向 GitHub 发送股票服务令牌。")
 
         def update():
@@ -322,6 +331,11 @@ class Preferences:
                 + self.sync_status
             )
             update_status.set(self.updater.status)
+            if notes.get("1.0", "end-1c") != self.updater.notes:
+                notes.configure(state="normal")
+                notes.delete("1.0", "end")
+                notes.insert("1.0", self.updater.notes)
+                notes.configure(state="disabled")
             w.after(800, update)
 
         update()

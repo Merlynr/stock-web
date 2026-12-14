@@ -1,0 +1,87 @@
+name: Build and release Xiaoman
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: Publish as a test release
+        type: boolean
+        default: true
+permissions:
+  contents: write
+concurrency:
+  group: xiaoman-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      PYTHONPATH: desktop_widget
+      PREVIEW: ${{ github.event_name != 'workflow_dispatch' || inputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Install build dependencies
+        run: python -m pip install Pillow==13.0.0 pystray==0.19.5 cryptography==51.0.1 PyInstaller==6.22.3
+      - name: Check version
+        shell: python
+        run: |
+          import os
+          from updater import VERSION
+          tag = 'v' + VERSION
+          if os.environ['GITHUB_REF_TYPE'] == 'tag' and os.environ['GITHUB_REF_NAME'] != tag:
+              raise SystemExit('Tag and client version differ')
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write('RELEASE_TAG=' + tag + '\n')
+      - name: Test
+        run: python -m unittest discover -s desktop_widget -t . -p "test_*.py"
+      - name: Build portable executable
+        run: python desktop_widget/build_pet.py
+      - name: Sign and prepare package
+        shell: python
+        env:
+          XIAOMAN_SIGNING_KEY: ${{ secrets.XIAOMAN_SIGNING_KEY }}
+        run: |
+          import hashlib, os, pathlib, shutil, subprocess, sys, zipfile
+          from updater import VERSION
+          dest = pathlib.Path('release')
+          dest.mkdir()
+          signed = bool(os.environ.get('XIAOMAN_SIGNING_KEY'))
+          if not signed and os.environ['PREVIEW'] != 'true':
+              raise SystemExit('Formal release requires XIAOMAN_SIGNING_KEY matching the client public key')
+          if signed:
+              subprocess.run([sys.executable, 'desktop_widget/sign_release.py', 'desktop_widget/dist/Xiaoman.exe', 'release'], check=True)
+              for p in (dest / 'xiaoman-release').iterdir():
+                  shutil.copy2(p, dest / p.name)
+              shutil.rmtree(dest / 'xiaoman-release')
+          else:
+              print('No signing key configured. Publishing manual-download test release only.')
+              shutil.copy2('desktop_widget/dist/Xiaoman.exe', dest / 'Xiaoman.exe')
+          with zipfile.ZipFile(dest / f'Xiaoman-v{VERSION}-Windows-x64.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+              for name in ('Xiaoman.exe', 'Xiaoman.json'):
+                  z.write(pathlib.Path('desktop_widget/dist') / name, name)
+          (dest / 'SHA256SUMS.txt').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n' for p in sorted(dest.iterdir()) if p.is_file()))
+          notes = pathlib.Path('desktop_widget/RELEASE_NOTES.md').read_text(encoding='utf8')
+          if not signed:
+              notes += '\n本测试版提供手动下载，尚未配置发布签名私钥，无法在旧客户端内自动安装。\n'
+          pathlib.Path('release-notes.md').write_text(notes, encoding='utf8')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Xiaoman-Windows-x64
+          path: release/*
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $previewArgs = @('--latest=false', '--prerelease')
+          if ($env:PREVIEW -ne 'true') { $previewArgs = @('--latest') }
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) { throw 'Release already exists; refusing to replace published binaries' }
+          $assets = Get-ChildItem release -File | ForEach-Object { $_.FullName }
+          gh release create $env:RELEASE_TAG @assets --target $env:GITHUB_SHA --title "小满 $env:RELEASE_TAG" --notes-file release-notes.md @previewArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }

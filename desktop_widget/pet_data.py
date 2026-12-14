@@ -39,6 +39,7 @@ DEFAULT = dict(
     outfit="自动",
     updates=False,
     server_updates=False,
+    preview_updates=False,
     swing=0.3,
     watch_drop=2.0,
     market_drop=1.0,
@@ -150,7 +151,7 @@ class Store:
             for k in ("muted_sound", "muted_tip"):
                 if not isinstance(self.cfg[k], list):
                     self.cfg[k] = []
-            for k in ("tray", "quiet", "hide_full", "fullscreen", "updates", "server_updates",
+            for k in ("tray", "quiet", "hide_full", "fullscreen", "updates", "server_updates", "preview_updates",
                       "ordinary_alerts", "hover_summary"):
                 self.cfg[k] = self.cfg[k] is True
             if not isinstance(self.cfg["outfit"], str):

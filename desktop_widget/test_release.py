@@ -190,10 +190,10 @@ class Windows(unittest.TestCase):
             silent=lambda: False,
         )
         check = u.Updater()
-        with patch.object(u, "download", return_value=None) as download:
+        with patch.object(u, "github_check", return_value=None) as download:
             check.check(app)
             result = check.results.get(timeout=3)
-            download.assert_called_once_with()
+            download.assert_called_once_with(False)
             check.results.put(result)
             check.poll(app, 0)
             self.assertIn("GitHub", check.status)
