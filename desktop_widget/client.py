@@ -318,7 +318,7 @@ class Client(Preferences, Pet):
             ("连接设置", self.configure),
             ("资讯阅读", lambda: self.buddy.open(4)),
             ("异动记录", lambda: self.open_messages("异动")),
-            ("建仓候选", lambda: self.open_messages("推荐")),
+            ("建仓候选", lambda: self.open_messages("建仓候选")),
             ("行为感知与网站分类", self.buddy.open),
             ("暂停行为感知" if self.cfg["sense"] else "开启行为感知", self.buddy.switch),
             ("唤醒" if self.snooze else "休眠（仍接收重要消息）", self.sleep),
@@ -920,14 +920,14 @@ class Client(Preferences, Pet):
         shortcuts = bar(w)
         for title, command in (("资讯阅读", lambda: self.buddy.open(4)),
                                ("异动记录", lambda: self.open_messages("异动")),
-                               ("建仓候选", lambda: self.open_messages("推荐"))):
+                               ("建仓候选", lambda: self.open_messages("建仓候选"))):
             button(shortcuts, title, command).pack(side="left", padx=4)
         self.filters = bar(w)
         self.category = tk.StringVar(w, "全部")
         start_filter = "待确认" if self.store.pending() else "未读" if any(not a["read"] for a in self.store.rows) else "近30天"
         self.period = tk.StringVar(w, start_filter)
         for var, values in [
-            (self.category, ("全部", "持仓", "推荐", "异动", "自选", "大盘")),
+            (self.category, ("全部", "持仓", "推荐", "建仓候选", "异动", "自选", "大盘")),
             (self.period, ("近30天", "今日", "未读", "待确认")),
         ]:
             m = tk.OptionMenu(self.filters, var, *values, command=lambda _: self.render())
@@ -1038,7 +1038,9 @@ class Client(Preferences, Pet):
         elif self.page == "消息":
             for a in self.store.rows:
                 cat, period = self.category.get(), self.period.get()
-                if cat not in ("全部", category(a)) and not (
+                if cat == "建仓候选" and a.get("kind") != "dataset_admitted":
+                    continue
+                if cat not in ("全部", "建仓候选", category(a)) and not (
                     cat == "自选" and "自选" in a.get("sources", [])
                 ):
                     continue
@@ -1049,7 +1051,7 @@ class Client(Preferences, Pet):
                 self.display.append(a)
                 flag = "已读" if a["read"] else "确认!" if urgent(a) else "未读"
                 rows.append((
-                    f" {flag}  {a['date'][5:]} {a.get('time', '')}  {category(a)}  {a.get('name', '')}  {a.get('signal', '')}",
+                    f" {flag}  {a['date'][5:]} {a.get('time', '')}  {'建仓候选' if a.get('kind') == 'dataset_admitted' else category(a)}  {a.get('name', '')}  {a.get('signal', '')}",
                     INK if a["read"] else RED if urgent(a) else GREEN,
                 ))
         else:

@@ -321,7 +321,7 @@ class Preferences:
         text(alerts, "默认提示止盈止损和建仓候选。异动保留在情报站，普通提醒每 90 秒最多一次。")
         button(alerts, "试听轻柔提示音", lambda: chime(self.store.path.parent)).pack()
         status = tk.StringVar(w)
-        text(network, "连接与消息同步 · 断网后自动重试，最长间隔 60 秒", True)
+        text(network, "连接状态会区分网络故障、令牌授权和服务错误，并显示下次重试时间。", True)
         backups = line(network)
         button(backups, "备份数据", self.export_data).pack(side="left")
         button(backups, "导入旧配置 / 备份", self.import_data).pack(side="left")
