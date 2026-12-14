@@ -365,7 +365,7 @@ class Buddy:
         except ValueError as ex:
             messagebox.showerror("网站分类", str(ex), parent=self.app.studio)
             return
-        updates = {k: self.vars[k].get() for k in ("sense", "titles", "learn", "events", "news_notify")}
+        updates = {k: self.vars[k].get() for k in ("sense", "titles", "infer_apps", "app_titles", "learn", "events", "news_notify")}
         before = self.cfg["subscriptions"]
         old_words = self.cfg["keywords"]
         self.cfg.update(
