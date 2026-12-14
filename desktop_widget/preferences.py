@@ -9,7 +9,7 @@ import winsound
 from datetime import date
 from tkinter import filedialog, messagebox, ttk
 
-from buddy import FONT, GREEN, PAPER, button, text
+from buddy import FONT, GREEN, INK, PAPER, button, text
 from companion import LABELS
 from life import MILESTONES, OUTFITS, TREE, Life
 from sounds import chime
