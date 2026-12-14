@@ -14,7 +14,7 @@ CAREERS = {
 }
 MILESTONES = ((0, "种子"), (10, "萌芽"), (40, "新枝"), (100, "成树"), (240, "繁茂"))
 
-OUTFITS = ("自动", "原装", "程序员眼镜", "机械键盘", "财神帽", "生日帽", "冬日帽")
+OUTFITS = ("自动", "原装", "程序员眼镜", "机械键盘", "学者眼镜", "学士帽", "财神帽", "生日帽", "冬日帽")
 
 
 def outfit(choice, day):
@@ -114,6 +114,26 @@ class Life:
                 changed = True
         return changed
 
+    def unlocked_outfits(self):
+        unlocked = ["自动", "原装", "财神帽", "生日帽", "冬日帽"]
+        xp = self.data.setdefault("career_xp", {})
+        if xp.get("程序员", 0) >= 10:
+            unlocked.append("程序员眼镜")
+        if xp.get("程序员", 0) >= 40:
+            unlocked.append("机械键盘")
+        if xp.get("备考公", 0) >= 10:
+            unlocked.append("学者眼镜")
+        if xp.get("备考公", 0) >= 40:
+            unlocked.append("学士帽")
+        return tuple(unlocked)
+
+    def affinity_breakdown(self):
+        visits = min(100, len(self.days))
+        pets = min(100, sum(min(3, row.get("pets", 0)) for row in self.days.values()))
+        minutes = min(100, sum(min(3, row.get("minutes", 0) // 10) for row in self.days.values()))
+        total = min(100, visits + pets + minutes)
+        return total, visits, pets, minutes
+
     def tree(self):
         branches = self.data.setdefault("branches", {})
         career = self.data.get("career", "程序员")
@@ -128,15 +148,22 @@ class Life:
             if next_node:
                 progress += f" · 距{next_node[1]} {next_node[0]-xp}"
             lines.append(f"{name}  ──  {progress}")
-        lines.append(f"最佳連續計畫打卡  {self.data.get('best_streak', 0)} 天")
-        lines.append("解鎖節點：種子 0 · 萌芽 10 · 新枝 40 · 成樹 100 · 繁茂 240 XP")
+        rewards = {"程序员": ((10, "程序员眼镜"), (40, "机械键盘")),
+                   "备考公": ((10, "学者眼镜"), (40, "学士帽"))}
+        lines.append(f"{career_branch}经验  {career_xp} XP")
+        for threshold, item in rewards[career]:
+            lines.append(f"{item} · {'已解锁' if career_xp >= threshold else f'路线经验达到 {threshold} 解锁'}")
+        lines.append("成长路线随前台活动自动切换，已获得经验保留。")
+        streaks = self.data.get("streaks", {})
+        if streaks:
+            lines.append("各计划连续打卡：" + " · ".join(f"{name} {days} 天" for name, days in sorted(streaks.items())))
+        lines.append(f"最佳连续计划打卡 {self.data.get('best_streak', 0)} 天")
+        lines.append("解锁节点：种子 0 · 萌芽 10 · 新枝 40 · 成树 100 · 繁茂 240 XP")
         return "\n".join(lines)
 
     def describe(self, mode):
         visits = self.data["visits"]
-        affinity = min(
-            100, sum(min(3, row["pets"]) + min(3, row["minutes"] // 10) + 1 for row in self.days.values())
-        )
+        affinity, visit_points, pet_points, minute_points = self.affinity_breakdown()
         stage = "小牛" if visits < 7 else "青年牛" if visits < 30 else "成熟牛"
         mood = {
             "bell": "警觉",
@@ -156,7 +183,7 @@ class Life:
             )
             if self.data.get(key, 0) >= n
         ]
-        return f"Lv.{1 + self.data['xp'] // 60} · 经验 {self.data['xp'] % 60}/60 · 陪伴 {visits} 天   ·   {stage}   ·   {mood}   ·   亲密度 {affinity}/100", "、".join(
+        return f"Lv.{1 + self.data['xp'] // 60} · 经验 {self.data['xp'] % 60}/60 · 陪伴 {visits} 天   ·   {stage}   ·   {mood}   ·   亲密度 {affinity}/100（陪伴 {visit_points} + 摸头 {pet_points} + 时长 {minute_points}）", "、".join(
             awards
         ) or "完成首次复盘即可解锁成就"
 

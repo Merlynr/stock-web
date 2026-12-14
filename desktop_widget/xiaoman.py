@@ -265,11 +265,16 @@ def draw_pet(mode, t, scale=3, facing_left=False, outfit="原装"):
             if mode != "offline":
                 line(EDGE, x + 3 * k, -6, x - 3 * k, -4, width=2)
         box("#f39165", x - 2, 5, 4, 1)
-    if outfit == "程序员眼镜" and mode != "scan":
+    if outfit in ("程序员眼镜", "学者眼镜") and mode != "scan":
         for x in (-8, 10):
             d.rounded_rectangle((ox + x - 6, oy - 4, ox + x + 6, oy + 4), 2, outline="#202c46", width=2)
             line("#83d1eb", x - 4, -2, x - 2, -2)
         line("#202c46", -2, -1, 4, -1, width=2)
+    if outfit == "学士帽":
+        poly("#263b67", -14, -14, -9, -25, 9, -25, 14, -14, edge=EDGE)
+        box("#f4c95d", -16, -14, 33, 4)
+        line("#f4c95d", 8, -22, 14, -12, width=2)
+        box("#f4c95d", 12, -13, 4, 4)
     if outfit in ("生日帽", "冬日帽", "财神帽"):
         color = {"生日帽": "#ec657d", "冬日帽": "#268f96", "财神帽": "#c92320"}[outfit]
         if outfit == "财神帽":

@@ -178,7 +178,7 @@ class Preferences:
         entry = tk.Entry(w, textvariable=plan, font=(FONT, 10))
         entry.pack(fill="x", padx=14, pady=4)
         entry.insert(0, "例如：收盘复盘")
-        text(w, "每5分钟专注活动 +1 枝干经验（每日每枝30）；每分钟陪伴 +1 总经验；计划打卡 +5。")
+        text(w, "每5分钟专注活动 +1 枝干经验（每日每枝30）；每分钟陪伴 +1 总经验；计划打卡 +5。成长节点会解锁路线装扮。")
         for var in (top, awards):
             tk.Label(w, textvariable=var, bg=PAPER, fg=GREEN, font=(FONT, 10)).pack(pady=4)
         row = tk.Frame(w, bg=PAPER)
@@ -285,7 +285,7 @@ class Preferences:
         row = line(basic)
         scale = tk.StringVar(w, ("迷你", "适中", "原版")[self.scale.get() - 1])
         costume = tk.StringVar(w, self.cfg["outfit"])
-        for title, var, choices in (("大小", scale, ("迷你", "适中", "原版")), ("装扮", costume, OUTFITS)):
+        for title, var, choices in (("大小", scale, ("迷你", "适中", "原版")), ("装扮", costume, self.life.unlocked_outfits())):
             tk.Label(row, text=title, bg=PAPER).pack(side="left", padx=6)
             ttk.Combobox(row, textvariable=var, values=choices, width=12, state="readonly").pack(
                 side="left"
@@ -297,7 +297,7 @@ class Preferences:
             ("资讯订阅", lambda: self.buddy.open(3)),
         ):
             button(row, title, fn).pack(side="left", padx=3)
-        text(basic, "自动装扮会在生日、元旦和圣诞节换装。")
+        text(basic, "自动装扮会在生日、元旦和圣诞节换装。成长路线可解锁程序员眼镜、机械键盘、学者眼镜和学士帽。")
         for k, (title, lo, hi) in LIMITS.items():
             row = line(market)
             tk.Label(row, text=title, bg=PAPER, width=25, anchor="w", font=(FONT, 10)).pack(side="left")
@@ -326,7 +326,7 @@ class Preferences:
         status = tk.StringVar(w)
         text(network, "连接状态会区分网络故障、令牌授权和服务错误，并显示下次重试时间。", True)
         backups = line(network)
-        button(backups, "备份数据", self.export_data).pack(side="left")
+        button(backups, "备份日记与网站规则", self.export_data).pack(side="left")
         button(backups, "导入旧配置 / 备份", self.import_data).pack(side="left")
         button(backups, "打开数据目录", lambda: os.startfile(self.store.path.parent)).pack(side="left")
         tk.Label(
