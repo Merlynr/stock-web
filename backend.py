@@ -793,7 +793,7 @@ def load_notify_config() -> dict[str, Any]:
 
 def save_notify_config(data: dict[str, Any]) -> None:
     cur = load_notify_config()
-    for k in ("smtp_host", "smtp_user", "smtp_pass", "email_to", "tg_bot_token", "tg_chat_id"):
+    for k in ("smtp_host", "smtp_user", "smtp_pass", "email_to", "tg_bot_token", "tg_chat_id", "zzhuan_url", "zzhuan_token"):
         if k in data:
             val = str(data[k] or "").strip()
             # 脱敏占位符不覆盖原密码/token
@@ -805,6 +805,10 @@ def save_notify_config(data: dict[str, Any]) -> None:
         cur["tg_insecure_ssl"] = bool(data["tg_insecure_ssl"])
     if "tg_focus_only" in data:
         cur["tg_focus_only"] = bool(data["tg_focus_only"])
+    if "zzhuan_enabled" in data:
+        cur["zzhuan_enabled"] = bool(data["zzhuan_enabled"])
+    if "zzhuan_disable_direct_tg" in data:
+        cur["zzhuan_disable_direct_tg"] = bool(data["zzhuan_disable_direct_tg"])
     if "smtp_port" in data:
         try:
             cur["smtp_port"] = int(data["smtp_port"] or 465)
@@ -826,6 +830,11 @@ def masked_notify_config() -> dict[str, Any]:
         "tg_chat_id": cfg.get("tg_chat_id", ""),
         "tg_insecure_ssl": bool(cfg.get("tg_insecure_ssl", False)),
         "tg_focus_only": bool(cfg.get("tg_focus_only", True)),
+        "zzhuan_enabled": bool(cfg.get("zzhuan_enabled", False)),
+        "zzhuan_url": cfg.get("zzhuan_url", ""),
+        "zzhuan_token": "******" if cfg.get("zzhuan_token") else "",
+        "zzhuan_disable_direct_tg": bool(cfg.get("zzhuan_disable_direct_tg", True)),
+        "zzhuan_ready": bool(cfg.get("zzhuan_enabled") and cfg.get("zzhuan_url") and cfg.get("zzhuan_token")),
         "email_ready": bool(cfg.get("smtp_host") and cfg.get("smtp_user") and cfg.get("smtp_pass") and cfg.get("email_to")),
         "tg_ready": bool(cfg.get("tg_bot_token") and cfg.get("tg_chat_id")),
     }
@@ -960,11 +969,43 @@ _NOTIFY_BUFFER: dict[tuple[str, str], dict[str, Any]] = {}
 _NOTIFY_RESULTS: dict[tuple[str, str], tuple[dict[str, Any], str, float]] = {}
 
 
+def _send_zzhuan_sync(cfg: dict[str, Any], payload_json: str) -> str | None:
+    base = str(cfg.get("zzhuan_url") or "").strip().rstrip("/")
+    token = str(cfg.get("zzhuan_token") or "").strip()
+    if not (base and token):
+        return "zZhuan 配置不完整"
+    req = urllib.request.Request(
+        f"{base}/v1/events",
+        data=payload_json.encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": UA,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if 200 <= resp.status < 300:
+                return None
+            return f"HTTP {resp.status}"
+    except urllib.error.HTTPError as e:
+        if e.code == 409:
+            return None  # Conflict / already ingested with different body: do not retry forever
+        return f"HTTP {e.code}"
+    except Exception as e:
+        return str(e)
+
+
 def _notification_destination(channel, cfg):
     if channel == "email":
         if not all(cfg.get(key) for key in ("smtp_host", "smtp_user", "smtp_pass", "email_to")):
             return None
         route = [cfg["smtp_host"], cfg.get("smtp_port") or 465, cfg["smtp_user"], cfg["email_to"]]
+    elif channel == "zzhuan":
+        if not (cfg.get("zzhuan_enabled") and cfg.get("zzhuan_url") and cfg.get("zzhuan_token")):
+            return None
+        route = [cfg["zzhuan_url"].rstrip("/"), hashlib.sha256(cfg["zzhuan_token"].encode()).hexdigest()[:12]]
     else:
         if not (cfg.get("tg_bot_token") and cfg.get("tg_chat_id")):
             return None
@@ -972,18 +1013,50 @@ def _notification_destination(channel, cfg):
     return hashlib.sha256(json.dumps(route, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def _build_zzhuan_event_json(alert: dict[str, Any], alert_id: str, title: str, body: str) -> str:
+    kind = str(alert.get("kind") or "alert").strip()
+    level = "error" if kind in ("pos_sl", "pos_time", "price_sl") else ("warn" if kind.startswith(("pos_tp", "price_")) else "info")
+    privacy = "sensitive" if kind.startswith(("pos_", "position_")) else "personal"
+    ts = alert.get("event_ts") or time.time()
+    occurred = datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat()
+    ev = {
+        "source": "stock-web",
+        "source_event_id": str(alert.get("uid") or alert_id)[:256],
+        "event_type": f"stock.{kind}" if not kind.startswith("position_") else kind.replace("_", "."),
+        "occurred_at": occurred,
+        "summary": (f"{title} {body}".strip() or f"stock-web {kind}")[:2000],
+        "level": level,
+        "visibility": "shared",
+        "privacy_level": privacy,
+        "detail": alert,
+    }
+    return json.dumps(ev, ensure_ascii=False)
+
+
 def dispatch_alert_notifications(alert: dict[str, Any]) -> None:
     cfg = load_notify_config()
-    destinations = {channel: _notification_destination(channel, cfg) for channel in ("email", "tg")}
-    if not should_send_tg_alert(alert, cfg):
+    destinations = {channel: _notification_destination(channel, cfg) for channel in ("email", "tg", "zzhuan")}
+    if (cfg.get("zzhuan_enabled") and cfg.get("zzhuan_disable_direct_tg", True)) or not should_send_tg_alert(alert, cfg):
+        destinations["tg"] = None
+    if alert.get("kind") in ("position_upserted", "position_removed"):
+        destinations["email"] = None
         destinations["tg"] = None
     if not any(destinations.values()):
         return
     title, body = format_alert_notification(alert)
     alert_id = alert.setdefault("alert_id", uuid4().hex)
-    jobs = [dict(alert_id=alert_id, channel=channel, destination=destination, title=title, body=body,
-                 created_at=alert.get("event_ts") or time.time())
-            for channel, destination in destinations.items() if destination]
+    jobs = [
+        dict(
+            alert_id=alert_id,
+            channel=channel,
+            destination=destination,
+            title=title,
+            body=_build_zzhuan_event_json(alert, alert_id, title, body) if channel == "zzhuan" else body,
+            created_at=alert.get("event_ts") or time.time(),
+        )
+        for channel, destination in destinations.items()
+        if destination
+    ]
     try:
         notification_outbox.enqueue(jobs)
     except (OSError, sqlite3.Error):
@@ -1016,6 +1089,8 @@ def _deliver_notification(job):
         try:
             if channel == "email":
                 error = _send_email_sync(cfg, job["title"], job["body"])
+            elif channel == "zzhuan":
+                error = _send_zzhuan_sync(cfg, job["body"])
             else:
                 error = _send_tg_sync(cfg, job["title"] + "\n" + job["body"])
             result = "retry" if error else "sent"
@@ -2255,6 +2330,14 @@ class AppHandler(SimpleHTTPRequestHandler):
                         payload["name"] = q["name"]
                 items = _edit_position(payload)
                 scan_monitor_once(force_pool=True)
+                dispatch_alert_notifications({
+                    **payload,
+                    "alert_id": f"pos-upsert:{code}:{int(time.time() * 1000)}",
+                    "kind": "position_upserted",
+                    "name": payload.get("name") or code,
+                    "signal": f"持仓更新 {code}",
+                    "event_ts": time.time(),
+                })
                 quotes = fetch_batch_quotes([p["code"] for p in items])
                 enriched = positions_view(items, quotes)
                 self._send_json({"list": enriched})
@@ -2274,6 +2357,14 @@ class AppHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error":"平仓记录写入失败"},500)
                 return
             scan_monitor_once(force_pool=True)
+            dispatch_alert_notifications({
+                **payload,
+                "alert_id": f"pos-remove:{payload.get('code', '')}:{int(time.time() * 1000)}",
+                "kind": "position_removed",
+                "name": payload.get("name") or payload.get("code", ""),
+                "signal": f"持仓平仓 {payload.get('code', '')}",
+                "event_ts": time.time(),
+            })
             self._send_json({"list": items, "reviews": positions_manager.load_trade_reviews(20)})
             return
 

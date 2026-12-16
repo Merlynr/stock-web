@@ -89,7 +89,7 @@ class MenuTests(unittest.TestCase):
                     # Windows delivers the selected command after tk_popup returns.
                     app.menu.invoke("连接设置")
                     self.assertIsNotNone(app.settings)
-                    self.assertEqual(app.menu.index("end"), 17)
+                    self.assertEqual(app.menu.index("end"), 18)
                     app.close("settings")
                 self.assertEqual(popup.call_count, 2)
                 app.menu.invoke("开启自由活动")

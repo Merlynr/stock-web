@@ -316,6 +316,7 @@ class Client(Preferences, Pet):
             ("陪伴日记", self.open_diary),
             ("显示小满" if self.hidden else "隐藏到托盘", self.toggle_hidden),
             ("连接设置", self.configure),
+            ("持仓交易 (建仓/买卖)", self.open_trade_dialog),
             ("资讯阅读", lambda: self.buddy.open(4)),
             ("异动记录", lambda: self.open_messages("异动")),
             ("建仓候选", lambda: self.open_messages("建仓候选")),
@@ -577,19 +578,29 @@ class Client(Preferences, Pet):
         gen = self.generation
         cursor = self.store.cursor or "initial"
         base, auth = self.cfg["server"], list(self.store.auth)
+        hub_token = str(self.cfg.get("hub_token") or "").strip()
 
         def work():
             try:
-                path = {
-                    "state": "/api/monitor/state?pet=1&cursor=" + cursor,
-                    "position": "/api/positions",
-                    "market": "/api/market/overview",
-                    "scan": "/api/monitor/scan",
-                }[kind]
-                data = fetch(base, auth, path, kind == "scan")
-                required = {"state": "alerts", "position": "list", "market": "indices"}.get(kind)
-                if required and not isinstance(data.get(required), list):
-                    raise ValueError("接口字段不完整")
+                if hub_token:
+                    path = {
+                        "state": "/v1/integrations/stock-web/pet-state",
+                        "position": "/v1/integrations/stock-web/pet-state",
+                        "market": "/v1/integrations/stock-web/market",
+                        "scan": "/v1/sync/stock-web/run",
+                    }[kind]
+                    data = fetch(base, [], path, kind == "scan", bearer_token=hub_token)
+                else:
+                    path = {
+                        "state": "/api/monitor/state?pet=1&cursor=" + cursor,
+                        "position": "/api/positions",
+                        "market": "/api/market/overview",
+                        "scan": "/api/monitor/scan",
+                    }[kind]
+                    data = fetch(base, auth, path, kind == "scan")
+                    required = {"state": "alerts", "position": "list", "market": "indices"}.get(kind)
+                    if required and not isinstance(data.get(required), list):
+                        raise ValueError("接口字段不完整")
                 self.jobs.put((gen, kind, data, ""))
             except Exception as ex:
                 msg = diagnose(ex)
@@ -661,7 +672,35 @@ class Client(Preferences, Pet):
             self.next_market = now + (120 if self.trading else 600)
         elif kind == "position":
             self.pos_error = "持仓暂不可用" if msg else ""
-            self.positions = data.get("list", [])
+            self.positions = data.get("list", []) if "list" in data else [
+                dict(item.get("detail") or {}, code=item.get("entity_id"))
+                for item in data.get("positions", [])
+                if isinstance(item, dict)
+            ]
+            self.render()
+            return
+        if kind == "state" and self.cfg.get("hub_token") and "positions" in data:
+            self.positions = [
+                dict(item.get("detail") or {}, code=item.get("entity_id"))
+                for item in data.get("positions", [])
+                if isinstance(item, dict) and (item.get("detail") or {}).get("action") != "remove"
+            ]
+            converted_alerts = []
+            for ev in data.get("alerts", []):
+                detail = dict(ev.get("detail") or {})
+                detail.setdefault("uid", ev.get("source_event_id") or str(ev.get("id")))
+                detail.setdefault("alert_id", detail["uid"])
+                detail.setdefault("name", detail.get("name") or ev.get("source"))
+                detail.setdefault("signal", detail.get("signal") or ev.get("summary"))
+                detail.setdefault("kind", detail.get("kind") or ev.get("event_type", "").removeprefix("stock."))
+                converted_alerts.append(detail)
+            data = {
+                **data,
+                "alerts": converted_alerts,
+                "reports": [dict(r.get("detail") or {}) for r in data.get("reports", []) if isinstance(r, dict)],
+                "pool": [],
+                "watchlist": [],
+            }
             self.update_mood()
         else:
             self.checked = datetime.now().strftime("%H:%M:%S")
@@ -830,11 +869,12 @@ class Client(Preferences, Pet):
         return w
 
     def configure(self):
-        w = self.window("settings", "小满 · 连接设置", 465, 375)
-        label(w, "连接到你的股票监控服务", size=13).pack(pady=10)
+        w = self.window("settings", "小满 · 连接设置", 465, 420)
+        label(w, "连接到 zZhuan 中台或股票监控服务", size=13).pack(pady=10)
         fields = []
         for title, value in zip(
-            ("服务地址", "Client ID", "Client Secret"), [self.cfg["server"], *self.store.auth]
+            ("服务地址", "Client ID", "Client Secret", "中台 Token"),
+            [self.cfg["server"], *self.store.auth, self.cfg.get("hub_token", "")],
         ):
             row = bar(w)
             label(row, title, width=12, anchor="w").pack(side="left")
@@ -844,7 +884,7 @@ class Client(Preferences, Pet):
             fields.append(f)
         label(
             w,
-            "Cloudflare Access 站点需填写已获授权的服务令牌。\n直连服务请清空两个令牌字段。\n令牌和历史仅限当前 Windows 账户读取。",
+            "推荐填 zZhuan 中台地址 + 中台 Token（此时清空 Client ID/Secret）。\n直连 stock-web 时清空“中台 Token”。",
             GREEN,
             9,
             justify="left",
@@ -853,10 +893,11 @@ class Client(Preferences, Pet):
         def apply():
             try:
                 server = address(fields[0].get())
-                auth = [f.get().strip() for f in fields[1:]]
+                auth = [f.get().strip() for f in fields[1:3]]
+                hub_token = fields[3].get().strip()
                 if any(auth) and (not all(auth) or not server.startswith("https://")):
                     raise ValueError("令牌需完整填写并使用 HTTPS")
-                changed = server != self.cfg["server"]
+                changed = server != self.cfg["server"] or bool(hub_token) != bool(self.cfg.get("hub_token"))
                 if changed and any(auth) and any(a and a == b for a, b in zip(auth, self.store.auth)):
                     raise ValueError("更换服务地址时请先清空原令牌")
             except ValueError as ex:
@@ -878,6 +919,7 @@ class Client(Preferences, Pet):
                 self.mood = Mood(self.cfg)
                 self.badge()
             self.cfg["server"] = server
+            self.cfg["hub_token"] = hub_token
             self.store.auth = auth
             self.buddy.invalidate()
             if self.studio:
@@ -1172,6 +1214,7 @@ class Client(Preferences, Pet):
             )
         if code and page != "大盘":
             button(actions, "网页分析 / K线", lambda: self.website(code)).pack(side="left")
+            button(actions, "持仓交易", lambda: self.open_trade_dialog(a)).pack(side="left", padx=3)
 
         def ack():
             if page == "消息":
@@ -1199,6 +1242,82 @@ class Client(Preferences, Pet):
         body.pack(expand=True, fill="both")
         body.insert("end", "\n\n".join(lines))
         body.configure(state="disabled")
+
+    def open_trade_dialog(self, preset=None):
+        import uuid
+
+        w = self.window("trade", "小满 · 持仓交易", 420, 390)
+        preset = preset if isinstance(preset, dict) else {}
+        label(w, "建仓 / 买卖 / 平仓（经中台幂等同步）", size=12).pack(pady=8)
+        entries = {}
+        defaults = [
+            ("code", "股票代码", str(preset.get("code") or "")),
+            ("name", "股票名称", str(preset.get("name") or "")),
+            ("shares", "持仓股数", str(preset.get("shares") or preset.get("qty") or "100")),
+            ("buy_price", "成本价", str(preset.get("buy_price") or "")),
+            ("take_profit", "止盈价(可选)", str(preset.get("take_profit") or preset.get("tp1") or "")),
+            ("stop_loss", "止损价(可选)", str(preset.get("stop_loss") or "")),
+        ]
+        for key, title, val in defaults:
+            row = bar(w)
+            label(row, title, width=12, anchor="w").pack(side="left")
+            ent = tk.Entry(row, font=(FONT, 10))
+            ent.insert(0, val)
+            ent.pack(fill="x", expand=True, pady=3)
+            entries[key] = ent
+
+        action_var = tk.StringVar(value="upsert")
+        act_row = bar(w)
+        label(act_row, "操作类型", width=12, anchor="w").pack(side="left")
+        tk.Radiobutton(act_row, text="建仓/加减仓", variable=action_var, value="upsert", bg=MILK).pack(side="left")
+        tk.Radiobutton(act_row, text="清仓平仓", variable=action_var, value="remove", bg=MILK).pack(side="left")
+
+        op_state = {"id": uuid.uuid4().hex}
+
+        def submit():
+            code = entries["code"].get().strip()
+            if not code:
+                messagebox.showerror("参数错误", "请填写股票代码", parent=w)
+                return
+            action = action_var.get()
+            payload = {"code": code, "name": entries["name"].get().strip()}
+            if action == "upsert":
+                try:
+                    payload["shares"] = int(float(entries["shares"].get().strip() or "0"))
+                    payload["buy_price"] = float(entries["buy_price"].get().strip() or "0")
+                except ValueError:
+                    messagebox.showerror("参数错误", "股数和成本价需为数字", parent=w)
+                    return
+                if entries["take_profit"].get().strip():
+                    payload["take_profit"] = float(entries["take_profit"].get().strip())
+                if entries["stop_loss"].get().strip():
+                    payload["stop_loss"] = float(entries["stop_loss"].get().strip())
+
+            base, auth = self.cfg["server"], list(self.store.auth)
+            hub_token = str(self.cfg.get("hub_token") or "").strip()
+
+            def send():
+                try:
+                    if hub_token:
+                        res = fetch(
+                            base, [], "/v1/integrations/stock-web/positions",
+                            bearer_token=hub_token,
+                            json_body={"operation_id": op_state["id"], "action": action, "payload": payload},
+                        )
+                    else:
+                        path = "/api/positions/upsert" if action == "upsert" else "/api/positions/remove"
+                        res = fetch(base, auth, path, json_body=payload)
+                    self.root.after(0, lambda: (
+                        messagebox.showinfo("已同步", f"操作状态: {res.get('status', 'ok')}", parent=w),
+                        self.close("trade"),
+                        self.refresh(),
+                    ))
+                except Exception as ex:
+                    self.root.after(0, lambda: messagebox.showerror("同步失败（可重试，不会重复下单）", str(ex), parent=w))
+
+            threading.Thread(target=send, daemon=True).start()
+
+        button(w, "提交并同步", submit).pack(pady=10)
 
 
 def main():

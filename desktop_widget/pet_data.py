@@ -340,15 +340,22 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def fetch(server, auth, path, post=False):
+def fetch(server, auth, path, post=False, bearer_token="", json_body=None):
     headers = {"User-Agent": "Xiaoman/1.0", "Accept": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
     if any(auth):
         if not all(auth) or not server.startswith("https://"):
             raise ValueError("服务令牌需完整填写并使用 HTTPS")
         headers.update({"CF-Access-Client-Id": auth[0], "CF-Access-Client-Secret": auth[1]})
-    if post:
+    body_bytes = None
+    if json_body is not None:
         headers["Content-Type"] = "application/json"
-    req = request.Request(server + path, data=b'{"force_pool":true}' if post else None, headers=headers)
+        body_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+    elif post:
+        headers["Content-Type"] = "application/json"
+        body_bytes = b'{"force_pool":true}'
+    req = request.Request(server + path, data=body_bytes, headers=headers)
     try:
         with request.build_opener(NoRedirect()).open(req, timeout=10) as res:
             if "json" not in res.headers.get_content_type():
