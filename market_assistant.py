@@ -66,6 +66,15 @@ def records(con, day, kind):
     ]
 
 
+def recent_trades(limit=50):
+    with journal() as con:
+        rows = con.execute(
+            "SELECT data FROM events WHERE kind='trade' ORDER BY day DESC, rowid DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    return [json.loads(r[0]) for r in rows]
+
+
 def reports(now):
     today = stamp(now)
     with journal() as con:

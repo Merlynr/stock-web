@@ -2071,11 +2071,18 @@ class AppHandler(SimpleHTTPRequestHandler):
             pos_list = positions_manager.load_positions()
             quotes = fetch_batch_quotes([p["code"] for p in pos_list]) if pos_list else {}
             enriched = positions_view(pos_list, quotes)
-            self._send_json({"list": enriched, "reviews": positions_manager.load_trade_reviews(20)})
+            self._send_json({
+                "list": enriched,
+                "reviews": positions_manager.load_trade_reviews(20),
+                "trades": assistant.recent_trades(50),
+            })
             return
 
         if parsed.path == "/api/positions/reviews":
-            self._send_json({"list": positions_manager.load_trade_reviews(50)})
+            self._send_json({
+                "list": positions_manager.load_trade_reviews(50),
+                "trades": assistant.recent_trades(50),
+            })
             return
 
         if parsed.path == "/api/notify/config":

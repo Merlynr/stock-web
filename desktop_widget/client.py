@@ -106,7 +106,7 @@ class Client(Preferences, Pet):
         self.sample = None
         self.error = "正在连接…"
         self.scan = self.status = ""
-        self.positions, self.watch, self.indices, self.reviews = [], [], [], []
+        self.positions, self.watch, self.indices, self.reviews, self.trades = [], [], [], [], []
         self.mood = Mood(self.cfg)
         self.mode = "idle"
         self.risk_until = 0
@@ -686,6 +686,8 @@ class Client(Preferences, Pet):
             ]
             if isinstance(data.get("reviews"), list):
                 self.reviews = data["reviews"]
+            if isinstance(data.get("trades"), list):
+                self.trades = data["trades"]
             self.render()
             return
         else:
@@ -698,6 +700,8 @@ class Client(Preferences, Pet):
                 ]
                 if isinstance(data.get("reviews"), list):
                     self.reviews = data["reviews"]
+                if isinstance(data.get("trades"), list):
+                    self.trades = data["trades"]
                 converted_alerts = []
                 for ev in data.get("alerts", []):
                     detail = dict(ev.get("detail") or {})
@@ -1117,23 +1121,46 @@ class Client(Preferences, Pet):
                     INK if a["read"] else RED if urgent(a) else GREEN,
                 ))
         elif self.page == "成交记录":
-            for r in self.reviews:
-                self.display.append(r)
-                dt = str(r.get("closed_at") or "")[5:16]
-                sh = f"{r['shares']}股" if r.get("shares") else ""
-                pnl = r.get("pnl_amount")
-                pct = r.get("pnl_pct")
-                if self.cfg["privacy"]:
-                    stat = f"收益率 {pct:+.2f}%" if pct is not None else "已平仓"
+            combined = [
+                (str(t.get("time") or "").replace("T", " ")[:19], "trade", t)
+                for t in self.trades if isinstance(t, dict)
+            ] + [
+                (str(r.get("closed_at") or "").replace("T", " ")[:19], "review", r)
+                for r in self.reviews if isinstance(r, dict)
+            ]
+            combined.sort(key=lambda item: item[0], reverse=True)
+            for ts, kind, item in combined:
+                dt = ts[5:16]
+                if kind == "trade":
+                    qty = int(item.get("qty") or 0)
+                    tag = "买入/加仓" if qty > 0 else "部分卖出"
+                    px = item.get("price")
+                    fee = float(item.get("fee") or 0)
+                    if self.cfg["privacy"]:
+                        stat = f"{qty:+d}股"
+                    elif px:
+                        cash = -qty * float(px) - fee
+                        stat = f"{qty:+d}股 @ {px}  资金 {cash:+,.2f}元"
+                    else:
+                        stat = f"{qty:+d}股 (未填成交价)"
+                    color = RED if qty > 0 else GREEN
+                    self.display.append({**item, "_record_kind": "trade"})
+                    rows.append((f" {dt}  [{tag}] {item.get('name', '')} {item.get('code', '')}  {stat}", color))
                 else:
-                    bp = r.get("buy_price")
-                    sp = r.get("sell_price")
-                    px = f"{bp}→{sp}" if bp and sp else "未填成交价"
-                    amt = f"{pnl:+,.2f}元" if pnl is not None and sp else ""
-                    pct_s = f"({pct:+.2f}%)" if pct is not None else ""
-                    stat = f"{px}  {amt}{pct_s}".strip()
-                color = RED if (pnl or pct or 0) > 0 else GREEN if (pnl or pct or 0) < 0 else INK
-                rows.append((f" {dt}  {r.get('name', '')} {r.get('code', '')}  {sh}  {stat}", color))
+                    sh = f"{item['shares']}股" if item.get("shares") else ""
+                    pnl = item.get("pnl_amount")
+                    pct = item.get("pnl_pct")
+                    if self.cfg["privacy"]:
+                        stat = f"收益率 {pct:+.2f}%" if pct is not None else "已平仓"
+                    else:
+                        bp, sp = item.get("buy_price"), item.get("sell_price")
+                        px = f"{bp}→{sp}" if bp and sp else "未填成交价"
+                        amt = f"{pnl:+,.2f}元" if pnl is not None and sp else ""
+                        pct_s = f"({pct:+.2f}%)" if pct is not None else ""
+                        stat = f"{px}  {amt}{pct_s}".strip()
+                    color = RED if (pnl or pct or 0) > 0 else GREEN if (pnl or pct or 0) < 0 else INK
+                    self.display.append({**item, "_record_kind": "review"})
+                    rows.append((f" {dt}  [清仓] {item.get('name', '')} {item.get('code', '')}  {sh}  {stat}", color))
         else:
             for q in {"我的持仓": self.positions, "自选股": self.watch, "大盘": self.indices}[self.page]:
                 self.display.append(q)
@@ -1213,13 +1240,26 @@ class Client(Preferences, Pet):
                 if key in a:
                     lines.append(f"{title}    {a[key]} 股")
         if page == "成交记录":
-            for k, title in (("closed_at", "平仓时间"), ("held_days", "持股天数"), ("reason", "平仓原因")):
-                if a.get(k) is not None:
-                    lines.append(f"{title}    {a[k]}")
-            if not private:
-                for k, title in (("shares", "成交股数"), ("buy_price", "买入价"), ("sell_price", "卖出价"), ("dividend_cash", "分红现金"), ("pnl_amount", "已实现盈亏")):
+            if a.get("_record_kind") == "trade":
+                qty = int(a.get("qty") or 0)
+                lines.append(f"操作类型    {'买入 / 加仓' if qty > 0 else '卖出 / 减仓'}")
+                lines.append(f"成交时间    {str(a.get('time') or '').replace('T', ' ')[:19]}")
+                if not private:
+                    lines.append(f"成交股数    {qty:+d} 股")
+                    if a.get("price") is not None:
+                        cash = -qty * float(a["price"]) - float(a.get("fee") or 0)
+                        lines.append(f"成交均价    {a['price']}")
+                        lines.append(f"资金变动    {cash:+,.2f} 元")
+                    if a.get("fee") is not None:
+                        lines.append(f"手续费      {a['fee']}")
+            else:
+                for k, title in (("closed_at", "平仓时间"), ("held_days", "持股天数"), ("reason", "平仓原因")):
                     if a.get(k) is not None:
                         lines.append(f"{title}    {a[k]}")
+                if not private:
+                    for k, title in (("shares", "成交股数"), ("buy_price", "买入价"), ("sell_price", "卖出价"), ("dividend_cash", "分红现金"), ("pnl_amount", "已实现盈亏")):
+                        if a.get(k) is not None:
+                            lines.append(f"{title}    {a[k]}")
         if private and page in ("我的持仓", "成交记录", "自选股"):
             lines.append("隐私模式已开启。右键小满可显示金额。")
         if page == "大盘" or not private:
@@ -1333,6 +1373,8 @@ class Client(Preferences, Pet):
                 try:
                     payload["shares"] = int(float(entries["shares"].get().strip() or "0"))
                     payload["buy_price"] = float(entries["buy_price"].get().strip() or "0")
+                    if payload["buy_price"] > 0:
+                        payload["fill_price"] = payload["buy_price"]
                 except ValueError:
                     messagebox.showerror("参数错误", "股数和成本价需为数字", parent=w)
                     return
