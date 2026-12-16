@@ -31,3 +31,18 @@ python backend.py
 ```bash
 python -m unittest discover -s . -p "test_*.py" -v
 ```
+
+## 发布与自动升级规范（Git Tag）
+
+生产环境**不随 `master` 日常提交自动升级**，统一通过 `v*.*.*` 标签发版（同时触发 GitHub Actions 打包桌宠 `Xiaoman` 与 VPS 服务端自动升级）：
+
+1. **发版流程（供开发者与后续 AI 遵循）**：
+   - 将代码提交并推送到 `master`。
+   - 更新 `desktop_widget/updater.py` 版本号与 `desktop_widget/RELEASE_NOTES.md`（若涉及桌宠），提交后打标签并推送：`git tag vX.Y.Z && git push origin vX.Y.Z`。
+2. **VPS 自动升级与回滚**：
+   - 使用 `./deploy.sh --watch-tag`（配合 `cron` 每 5 分钟运行一次）。检测到新 `v*.*.*` 标签后自动切换标签、校验语法、重启服务并检查 `/status`；若失败自动回滚到上一版本。
+   - 手动指定标签部署：`./deploy.sh --tag vX.Y.Z`。
+
+```cron
+*/5 * * * * /data/workspace/stock-web/deploy.sh --watch-tag >> /var/log/stock-web-upgrade.log 2>&1
+```
