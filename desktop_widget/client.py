@@ -105,7 +105,7 @@ class Client(Preferences, Pet):
         self.sample = None
         self.error = "正在连接…"
         self.scan = self.status = ""
-        self.positions, self.watch, self.indices = [], [], []
+        self.positions, self.watch, self.indices, self.reviews = [], [], [], []
         self.mood = Mood(self.cfg)
         self.mode = "idle"
         self.risk_until = 0
@@ -533,13 +533,17 @@ class Client(Preferences, Pet):
     def totals(self):
         if self.pos_error:
             return self.pos_error
-        if not self.positions:
+        acct = account_summary(self.positions, self.reviews, self.cfg.get("account_capital", 0.0))
+        if not acct:
+            return "暂无持仓" if not self.positions else "持仓报价不完整"
+        total_pnl, pct, realized, _ = acct
+        if not self.positions and realized == 0:
             return "暂无持仓"
-        total = portfolio(self.positions)
-        if not total:
-            return "持仓报价不完整"
-        money = "" if self.cfg["privacy"] else f"  {total[0]:+,.2f} 元"
-        return f"持仓浮盈亏 {total[1]:+.2f}%{money}"
+        pct_text = f" {pct:+.2f}%" if pct is not None else ""
+        money = "" if self.cfg["privacy"] else f"  {total_pnl:+,.2f} 元"
+        if realized != 0 and not self.cfg["privacy"]:
+            money += f" (含已清仓 {realized:+,.2f})"
+        return f"账户盈亏{pct_text}{money}"
 
     def summary(self, manual=False):
         pending = self.store.pending()
@@ -677,6 +681,8 @@ class Client(Preferences, Pet):
                 for item in data.get("positions", [])
                 if isinstance(item, dict)
             ]
+            if isinstance(data.get("reviews"), list):
+                self.reviews = data["reviews"]
             self.render()
             return
         else:
@@ -686,6 +692,8 @@ class Client(Preferences, Pet):
                     for item in data.get("positions", [])
                     if isinstance(item, dict) and (item.get("detail") or item.get("payload") or {}).get("action") != "remove"
                 ]
+                if isinstance(data.get("reviews"), list):
+                    self.reviews = data["reviews"]
                 converted_alerts = []
                 for ev in data.get("alerts", []):
                     detail = dict(ev.get("detail") or {})
@@ -699,8 +707,8 @@ class Client(Preferences, Pet):
                     **data,
                     "alerts": converted_alerts,
                     "reports": [dict(r.get("detail") or r.get("payload") or {}) for r in data.get("reports", []) if isinstance(r, dict)],
-                    "pool": [],
-                    "watchlist": [],
+                    "pool": data.get("pool") or [],
+                    "watchlist": data.get("watchlist") or [],
                 }
             self.checked = datetime.now().strftime("%H:%M:%S")
             previous_error = self.error
@@ -868,16 +876,16 @@ class Client(Preferences, Pet):
         return w
 
     def configure(self):
-        w = self.window("settings", "小满 · 连接设置", 465, 420)
+        w = self.window("settings", "小满 · 连接设置", 465, 455)
         label(w, "连接到 zZhuan 中台或股票监控服务", size=13).pack(pady=10)
         fields = []
         for title, value in zip(
-            ("服务地址", "Client ID", "Client Secret", "中台 Token"),
-            [self.cfg["server"], *self.store.auth, self.store.hub_token],
+            ("服务地址", "Client ID", "Client Secret", "中台 Token", "账户本金(元)"),
+            [self.cfg["server"], *self.store.auth, self.store.hub_token, str(self.cfg.get("account_capital") or "")],
         ):
             row = bar(w)
             label(row, title, width=12, anchor="w").pack(side="left")
-            f = tk.Entry(row, font=(FONT, 10), show="*" if fields else "")
+            f = tk.Entry(row, font=(FONT, 10), show="*" if 1 <= len(fields) <= 3 else "")
             f.insert(0, value)
             f.pack(fill="x", expand=True, pady=4)
             fields.append(f)
@@ -894,6 +902,10 @@ class Client(Preferences, Pet):
                 server = address(fields[0].get())
                 auth = [f.get().strip() for f in fields[1:3]]
                 hub_token = fields[3].get().strip()
+                cap_raw = fields[4].get().strip()
+                capital = float(cap_raw) if cap_raw else 0.0
+                if capital < 0:
+                    raise ValueError("账户本金不能为负数")
                 if any(auth) and (not all(auth) or not server.startswith("https://")):
                     raise ValueError("令牌需完整填写并使用 HTTPS")
                 changed = server != self.cfg["server"] or bool(hub_token) != bool(self.store.hub_token)
@@ -918,6 +930,7 @@ class Client(Preferences, Pet):
                 self.mood = Mood(self.cfg)
                 self.badge()
             self.cfg["server"] = server
+            self.cfg["account_capital"] = capital
             self.store.hub_token = hub_token
             self.store.auth = auth
             self.buddy.invalidate()
@@ -1256,6 +1269,7 @@ class Client(Preferences, Pet):
             ("buy_price", "成本价", str(preset.get("buy_price") or "")),
             ("take_profit", "止盈价(可选)", str(preset.get("take_profit") or preset.get("tp1") or "")),
             ("stop_loss", "止损价(可选)", str(preset.get("stop_loss") or "")),
+            ("sell_price", "卖出价(平仓填)", ""),
         ]
         for key, title, val in defaults:
             row = bar(w)
@@ -1294,6 +1308,8 @@ class Client(Preferences, Pet):
                     payload["take_profit"] = float(entries["take_profit"].get().strip())
                 if entries["stop_loss"].get().strip():
                     payload["stop_loss"] = float(entries["stop_loss"].get().strip())
+            elif entries["sell_price"].get().strip():
+                payload["sell_price"] = float(entries["sell_price"].get().strip())
 
             op_state["busy"] = True
             if submit_btn is not None:

@@ -40,6 +40,7 @@ def read_saved(path):
 
 DEFAULT = dict(
     server="https://stock.taiche.eu.org",
+    account_capital=0.0,
     privacy=True,
     sound=True,
     ordinary_alerts=False,
@@ -185,6 +186,11 @@ class Store:
                     self.cfg[k] = val
                 except (ValueError, TypeError, OverflowError):
                     self.cfg[k] = DEFAULT[k]
+            try:
+                cap = float(self.cfg.get("account_capital") or 0.0)
+                self.cfg["account_capital"] = cap if math.isfinite(cap) and cap >= 0 else 0.0
+            except (ValueError, TypeError, OverflowError):
+                self.cfg["account_capital"] = 0.0
             for k in ("muted_sound", "muted_tip"):
                 if not isinstance(self.cfg[k], list):
                     self.cfg[k] = []
@@ -411,6 +417,49 @@ def portfolio(rows):
     cost = sum(p["shares"] * p["buy_price"] for p in valid)
     value = sum(p["shares"] * p["current_price"] + (p.get("dividend_cash") or 0) for p in valid)
     return value - cost, (value / cost - 1) * 100
+
+
+def realized_pnl(reviews):
+    total = 0.0
+    for r in reviews or ():
+        if not isinstance(r, dict):
+            continue
+        if r.get("pnl_amount") is not None:
+            try:
+                total += float(r["pnl_amount"])
+                continue
+            except (TypeError, ValueError):
+                pass
+        bp = float(r.get("buy_price") or 0)
+        sp = float(r.get("sell_price") or 0)
+        sh = float(r.get("shares") or 0)
+        div = float(r.get("dividend_cash") or 0)
+        if bp > 0 and sp > 0 and sh > 0:
+            total += (sp - bp) * sh + div
+    return total
+
+
+def account_summary(rows, reviews=(), capital=0.0):
+    """Return (total_pnl, pct_or_none, realized, unrealized) across held and closed trades."""
+    realized = realized_pnl(reviews)
+    if rows:
+        port = portfolio(rows)
+        if port is None:
+            return None
+        unrealized = port[0]
+        cost = sum(p["shares"] * p["buy_price"] for p in rows)
+    else:
+        unrealized = 0.0
+        cost = 0.0
+    total = realized + unrealized
+    base = float(capital or 0.0)
+    if base > 0:
+        pct = (total / base) * 100.0
+    elif cost > 0:
+        pct = (total / cost) * 100.0
+    else:
+        pct = None
+    return total, pct, realized, unrealized
 
 
 def position_quote_ok(row):

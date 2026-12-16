@@ -264,13 +264,16 @@ def record_trade_review(
     lots = _position_lots(pos, pos["buy_date"], shares) if pos.get("buy_date") else []
     gross_cash = sum(e["cash_per_share"] * e["eligible_shares"] for e in cash_dividends(lots, events, today))
     pnl_pct = round(((sp + gross_cash / shares) / bp - 1.0) * 100.0, 2) if sp > 0 and bp > 0 else None
+    pnl_amount = round((sp - bp) * shares + gross_cash, 2) if sp > 0 and bp > 0 else 0.0
     entry = {
         "code": str(pos.get("code") or ""),
         "name": str(pos.get("name") or pos.get("code") or ""),
+        "shares": shares,
         "buy_price": bp,
         "buy_date": str(pos.get("buy_date") or ""),
         "sell_price": round(sp, 3) if sp > 0 else None,
         "pnl_pct": pnl_pct,
+        "pnl_amount": pnl_amount,
         "held_days": count_trading_days_held(str(pos.get("buy_date") or ""), today, is_holiday),
         "dividend_cash": round(gross_cash, 2),
         "reason": str(reason or "").strip() or "手动平仓",
