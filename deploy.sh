@@ -61,7 +61,7 @@ restart_service() {
   else
     pkill -f "python3? .*backend\.py" || true
     sleep 1
-    HOST="$HOST" PORT="$PORT" nohup python3 backend.py > "$LOG_FILE" 2>&1 &
+    HOST="$HOST" PORT="$PORT" nohup python3 backend.py > "$LOG_FILE" 2>&1 9>&- &
   fi
 }
 
