@@ -19,7 +19,7 @@ from urllib import error, parse, request
 
 from pet_data import NoRedirect, data_path
 
-VERSION = "2.2.7"
+VERSION = "2.2.8"
 RELEASES = "https://github.com/Merlynr/stock-web/releases"
 ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 PUBLIC = "79e5c6528127e6c17e42e67b10a9bdec44d42c212ab38027e316c89f8f8570ec"

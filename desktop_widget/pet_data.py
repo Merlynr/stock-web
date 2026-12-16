@@ -157,6 +157,7 @@ class Store:
         self.recovered = False
         self.cfg = DEFAULT.copy()
         self.auth = ["", ""]
+        self.hub_token = ""
         self.rows = []
         self.cursor = ""
         self.gap = False
@@ -217,6 +218,7 @@ class Store:
                 if vault["server"] == self.cfg["server"]:
                     self.feeds = vault.get("feeds", [])
                     self.auth = vault["auth"]
+                    self.hub_token = str(vault.get("hub_token") or "")
                     self.rows = vault["rows"]
                     self.cursor = vault.get("cursor", "")
                     self.gap = vault.get("gap", False)
@@ -227,6 +229,7 @@ class Store:
         payload = dict(
             server=self.cfg["server"],
             auth=self.auth,
+            hub_token=self.hub_token,
             rows=self.rows,
             cursor=self.cursor,
             gap=self.gap,

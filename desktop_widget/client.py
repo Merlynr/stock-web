@@ -578,7 +578,7 @@ class Client(Preferences, Pet):
         gen = self.generation
         cursor = self.store.cursor or "initial"
         base, auth = self.cfg["server"], list(self.store.auth)
-        hub_token = str(self.cfg.get("hub_token") or "").strip()
+        hub_token = str(self.store.hub_token or "").strip()
 
         def work():
             try:
@@ -679,7 +679,7 @@ class Client(Preferences, Pet):
             ]
             self.render()
             return
-        if kind == "state" and self.cfg.get("hub_token") and "positions" in data:
+        if kind == "state" and str(self.store.hub_token or "").strip() and "positions" in data:
             self.positions = [
                 dict(item.get("detail") or {}, code=item.get("entity_id"))
                 for item in data.get("positions", [])
@@ -874,7 +874,7 @@ class Client(Preferences, Pet):
         fields = []
         for title, value in zip(
             ("服务地址", "Client ID", "Client Secret", "中台 Token"),
-            [self.cfg["server"], *self.store.auth, self.cfg.get("hub_token", "")],
+            [self.cfg["server"], *self.store.auth, self.store.hub_token],
         ):
             row = bar(w)
             label(row, title, width=12, anchor="w").pack(side="left")
@@ -897,7 +897,7 @@ class Client(Preferences, Pet):
                 hub_token = fields[3].get().strip()
                 if any(auth) and (not all(auth) or not server.startswith("https://")):
                     raise ValueError("令牌需完整填写并使用 HTTPS")
-                changed = server != self.cfg["server"] or bool(hub_token) != bool(self.cfg.get("hub_token"))
+                changed = server != self.cfg["server"] or bool(hub_token) != bool(self.store.hub_token)
                 if changed and any(auth) and any(a and a == b for a, b in zip(auth, self.store.auth)):
                     raise ValueError("更换服务地址时请先清空原令牌")
             except ValueError as ex:
@@ -919,7 +919,7 @@ class Client(Preferences, Pet):
                 self.mood = Mood(self.cfg)
                 self.badge()
             self.cfg["server"] = server
-            self.cfg["hub_token"] = hub_token
+            self.store.hub_token = hub_token
             self.store.auth = auth
             self.buddy.invalidate()
             if self.studio:
@@ -1294,7 +1294,7 @@ class Client(Preferences, Pet):
                     payload["stop_loss"] = float(entries["stop_loss"].get().strip())
 
             base, auth = self.cfg["server"], list(self.store.auth)
-            hub_token = str(self.cfg.get("hub_token") or "").strip()
+            hub_token = str(self.store.hub_token or "").strip()
 
             def send():
                 try:
