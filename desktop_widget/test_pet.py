@@ -103,9 +103,11 @@ class MenuTests(unittest.TestCase):
                     "alerts": [],
                     "reports": [],
                     "positions": [{"entity_id": "601939", "detail": {"code": "601939", "name": "建设银行", "shares": 800, "buy_price": 12.44, "current_price": 11.52, "day_pct": 0.17, "pnl_pct": -7.43, "quote_status": "live", "corporate_action_status": "ready"}}],
-                    "reviews": [],
+                    "reviews": [{"code": "000066", "name": "中国长城", "shares": 700, "buy_price": 13.0, "sell_price": 14.0, "pnl_amount": 700.0, "pnl_pct": 7.69, "closed_at": "2026-12-16 14:20"}],
                 }, "")
                 self.assertIn("账户盈亏", app.info.cget("text"))
+                app.change_page("成交记录")
+                self.assertEqual(len(app.display), 1)
                 app.close("center")
                 self.assertEqual(popup.call_count, 2)
                 app.menu.invoke("开启自由活动")

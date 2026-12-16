@@ -537,14 +537,16 @@ class Client(Preferences, Pet):
         acct = account_summary(self.positions, self.reviews, self.cfg.get("account_capital", 0.0))
         if not acct:
             return "暂无持仓" if not self.positions else "持仓报价不完整"
-        total_pnl, pct, realized, _ = acct
+        total_pnl, pct, realized, unrealized = acct
         if not self.positions and realized == 0:
             return "暂无持仓"
         pct_text = f" {pct:+.2f}%" if pct is not None else ""
-        money = "" if self.cfg["privacy"] else f"  {total_pnl:+,.2f} 元"
-        if realized != 0 and not self.cfg["privacy"]:
-            money += f" (含已清仓 {realized:+,.2f})"
-        return f"账户盈亏{pct_text}{money}"
+        if self.cfg["privacy"]:
+            hint = "含已清仓，右键可显示金额" if realized != 0 else "右键可显示金额"
+            return f"账户盈亏{pct_text}  ({hint})"
+        cap = float(self.cfg.get("account_capital") or 0.0)
+        prefix = f"总资产 {cap + total_pnl:,.2f}  ·  " if cap > 0 else ""
+        return f"{prefix}账户盈亏{pct_text} ({total_pnl:+,.2f}元)  ·  持仓 {unrealized:+,.2f}  ·  已清仓 {realized:+,.2f}"
 
     def summary(self, manual=False):
         pending = self.store.pending()
@@ -973,7 +975,7 @@ class Client(Preferences, Pet):
         nav = bar(w)
         self.page = "消息"
         self.tabs = {}
-        for name in ("消息", "简报", "我的持仓", "自选股", "大盘"):
+        for name in ("消息", "简报", "我的持仓", "成交记录", "自选股", "大盘"):
             b = button(nav, name, lambda n=name: self.change_page(n))
             b.pack(side="left", padx=2, expand=True, fill="x")
             self.tabs[name] = b
@@ -1114,6 +1116,24 @@ class Client(Preferences, Pet):
                     f" {flag}  {a['date'][5:]} {a.get('time', '')}  {'建仓候选' if a.get('kind') == 'dataset_admitted' else category(a)}  {a.get('name', '')}  {a.get('signal', '')}",
                     INK if a["read"] else RED if urgent(a) else GREEN,
                 ))
+        elif self.page == "成交记录":
+            for r in self.reviews:
+                self.display.append(r)
+                dt = str(r.get("closed_at") or "")[5:16]
+                sh = f"{r['shares']}股" if r.get("shares") else ""
+                pnl = r.get("pnl_amount")
+                pct = r.get("pnl_pct")
+                if self.cfg["privacy"]:
+                    stat = f"收益率 {pct:+.2f}%" if pct is not None else "已平仓"
+                else:
+                    bp = r.get("buy_price")
+                    sp = r.get("sell_price")
+                    px = f"{bp}→{sp}" if bp and sp else "未填成交价"
+                    amt = f"{pnl:+,.2f}元" if pnl is not None and sp else ""
+                    pct_s = f"({pct:+.2f}%)" if pct is not None else ""
+                    stat = f"{px}  {amt}{pct_s}".strip()
+                color = RED if (pnl or pct or 0) > 0 else GREEN if (pnl or pct or 0) < 0 else INK
+                rows.append((f" {dt}  {r.get('name', '')} {r.get('code', '')}  {sh}  {stat}", color))
         else:
             for q in {"我的持仓": self.positions, "自选股": self.watch, "大盘": self.indices}[self.page]:
                 self.display.append(q)
@@ -1192,7 +1212,15 @@ class Client(Preferences, Pet):
             for key, title in (("sellable_shares", "可卖"), ("locked_shares", "T+1 锁定")):
                 if key in a:
                     lines.append(f"{title}    {a[key]} 股")
-        if private and page in ("我的持仓", "自选股"):
+        if page == "成交记录":
+            for k, title in (("closed_at", "平仓时间"), ("held_days", "持股天数"), ("reason", "平仓原因")):
+                if a.get(k) is not None:
+                    lines.append(f"{title}    {a[k]}")
+            if not private:
+                for k, title in (("shares", "成交股数"), ("buy_price", "买入价"), ("sell_price", "卖出价"), ("dividend_cash", "分红现金"), ("pnl_amount", "已实现盈亏")):
+                    if a.get(k) is not None:
+                        lines.append(f"{title}    {a[k]}")
+        if private and page in ("我的持仓", "成交记录", "自选股"):
             lines.append("隐私模式已开启。右键小满可显示金额。")
         if page == "大盘" or not private:
             for k, title in (
