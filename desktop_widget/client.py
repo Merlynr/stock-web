@@ -679,30 +679,29 @@ class Client(Preferences, Pet):
             ]
             self.render()
             return
-        if kind == "state" and str(self.store.hub_token or "").strip() and "positions" in data:
-            self.positions = [
-                dict(item.get("detail") or {}, code=item.get("entity_id"))
-                for item in data.get("positions", [])
-                if isinstance(item, dict) and (item.get("detail") or {}).get("action") != "remove"
-            ]
-            converted_alerts = []
-            for ev in data.get("alerts", []):
-                detail = dict(ev.get("detail") or {})
-                detail.setdefault("uid", ev.get("source_event_id") or str(ev.get("id")))
-                detail.setdefault("alert_id", detail["uid"])
-                detail.setdefault("name", detail.get("name") or ev.get("source"))
-                detail.setdefault("signal", detail.get("signal") or ev.get("summary"))
-                detail.setdefault("kind", detail.get("kind") or ev.get("event_type", "").removeprefix("stock."))
-                converted_alerts.append(detail)
-            data = {
-                **data,
-                "alerts": converted_alerts,
-                "reports": [dict(r.get("detail") or {}) for r in data.get("reports", []) if isinstance(r, dict)],
-                "pool": [],
-                "watchlist": [],
-            }
-            self.update_mood()
         else:
+            if str(self.store.hub_token or "").strip() and "positions" in data:
+                self.positions = [
+                    dict(item.get("detail") or item.get("payload") or {}, code=item.get("entity_id"))
+                    for item in data.get("positions", [])
+                    if isinstance(item, dict) and (item.get("detail") or item.get("payload") or {}).get("action") != "remove"
+                ]
+                converted_alerts = []
+                for ev in data.get("alerts", []):
+                    detail = dict(ev.get("detail") or {})
+                    detail.setdefault("uid", ev.get("source_event_id") or str(ev.get("id")))
+                    detail.setdefault("alert_id", detail["uid"])
+                    detail.setdefault("name", detail.get("name") or ev.get("source"))
+                    detail.setdefault("signal", detail.get("signal") or ev.get("summary"))
+                    detail.setdefault("kind", detail.get("kind") or ev.get("event_type", "").removeprefix("stock."))
+                    converted_alerts.append(detail)
+                data = {
+                    **data,
+                    "alerts": converted_alerts,
+                    "reports": [dict(r.get("detail") or r.get("payload") or {}) for r in data.get("reports", []) if isinstance(r, dict)],
+                    "pool": [],
+                    "watchlist": [],
+                }
             self.checked = datetime.now().strftime("%H:%M:%S")
             previous_error = self.error
             self.error = msg
