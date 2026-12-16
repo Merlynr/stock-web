@@ -22,7 +22,26 @@ flowchart LR
 
 ---
 
-## 2. 核心功能模块
+## 2. 界面预览
+
+### Web 监控看板（`index.html`）
+实时展示监控池内的自选股、持仓、龙虎榜、股吧热榜与热门板块行情，自动标注持仓成本与四重止盈止损点位。
+
+![stock-web 监控看板](docs/images/stock-web-monitor.png)
+
+### Windows 桌宠「小满 · 情报站」
+通过 `zZhuan` 中台统一拉取盘中/休市状态、持仓浮盈亏与账户总收益、告警消息及每日简报，支持隐私隐藏金额与快速跳转分析。
+
+![小满情报站](docs/images/xiaoman-center.png)
+
+### 桌宠持仓交易弹窗（建仓 / 加减仓 / 平仓）
+在桌宠内即可直接录入建仓、调仓或清仓平仓（支持填写卖出价以计入已实现盈亏），提交后通过 `operation_id` 经 `zZhuan` 中台幂等同步至 `stock-web` 并重算监控池。
+
+![小满持仓交易](docs/images/xiaoman-trade.png)
+
+---
+
+## 3. 核心功能模块
 
 - **监控池与实时风控**（[backend.py](backend.py)、[positions_manager.py](positions_manager.py)）：
   - 合并自选股、近期龙虎榜、股吧热榜与热门板块领涨股，构建去重监控池。
