@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 BRANCH="${BRANCH:-master}"
 SERVICE_NAME="${SERVICE_NAME:-stock-web}"
-HOST="${HOST:-127.0.0.1}"
+HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-18888}"
 LOG_FILE="${LOG_FILE:-stock-web.log}"
 
