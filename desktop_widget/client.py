@@ -1271,9 +1271,12 @@ class Client(Preferences, Pet):
         tk.Radiobutton(act_row, text="建仓/加减仓", variable=action_var, value="upsert", bg=MILK).pack(side="left")
         tk.Radiobutton(act_row, text="清仓平仓", variable=action_var, value="remove", bg=MILK).pack(side="left")
 
-        op_state = {"id": uuid.uuid4().hex}
+        op_state = {"id": uuid.uuid4().hex, "busy": False}
+        submit_btn = None
 
         def submit():
+            if op_state["busy"]:
+                return
             code = entries["code"].get().strip()
             if not code:
                 messagebox.showerror("参数错误", "请填写股票代码", parent=w)
@@ -1292,8 +1295,23 @@ class Client(Preferences, Pet):
                 if entries["stop_loss"].get().strip():
                     payload["stop_loss"] = float(entries["stop_loss"].get().strip())
 
+            op_state["busy"] = True
+            if submit_btn is not None:
+                submit_btn.configure(state="disabled", text="同步中...")
             base, auth = self.cfg["server"], list(self.store.auth)
             hub_token = str(self.store.hub_token or "").strip()
+
+            def finish_ok(res):
+                op_state["busy"] = False
+                messagebox.showinfo("已同步", f"操作状态: {res.get('status', 'ok')}", parent=w)
+                self.close("trade")
+                self.refresh()
+
+            def finish_err(ex):
+                op_state["busy"] = False
+                if submit_btn is not None and w.winfo_exists():
+                    submit_btn.configure(state="normal", text="提交并同步")
+                messagebox.showerror("同步失败（可重试，不会重复下单）", str(ex), parent=w)
 
             def send():
                 try:
@@ -1306,17 +1324,14 @@ class Client(Preferences, Pet):
                     else:
                         path = "/api/positions/upsert" if action == "upsert" else "/api/positions/remove"
                         res = fetch(base, auth, path, json_body=payload)
-                    self.root.after(0, lambda: (
-                        messagebox.showinfo("已同步", f"操作状态: {res.get('status', 'ok')}", parent=w),
-                        self.close("trade"),
-                        self.refresh(),
-                    ))
+                    self.root.after(0, lambda r=res: finish_ok(r))
                 except Exception as ex:
-                    self.root.after(0, lambda: messagebox.showerror("同步失败（可重试，不会重复下单）", str(ex), parent=w))
+                    self.root.after(0, lambda e=ex: finish_err(e))
 
             threading.Thread(target=send, daemon=True).start()
 
-        button(w, "提交并同步", submit).pack(pady=10)
+        submit_btn = button(w, "提交并同步", submit)
+        submit_btn.pack(pady=10)
 
 
 def main():
