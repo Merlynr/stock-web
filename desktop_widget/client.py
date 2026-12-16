@@ -84,7 +84,7 @@ class Client(Preferences, Pet):
     def __init__(self, root, store):
         self.store = store
         self.cfg = store.cfg
-        self.center = self.settings = self.detail = None
+        self.center = self.settings = self.detail = self.trade = None
         self.studio = self.options = self.journal = None
         self.commands = queue.Queue()
         self.tray = Tray(self.commands)
@@ -841,7 +841,7 @@ class Client(Preferences, Pet):
         self.mode = mode
 
     def close(self, which):
-        win = getattr(self, which)
+        win = getattr(self, which, None)
         if win:
             win.destroy()
             setattr(self, which, None)
