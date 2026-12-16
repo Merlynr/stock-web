@@ -22,6 +22,7 @@ from pet_data import (
     RISK,
     Mood,
     Store,
+    account_summary,
     address,
     category,
     diagnose,
@@ -686,7 +687,8 @@ class Client(Preferences, Pet):
             self.render()
             return
         else:
-            if str(self.store.hub_token or "").strip() and "positions" in data:
+            hub_mode = bool(str(self.store.hub_token or "").strip() and "positions" in data)
+            if hub_mode:
                 self.positions = [
                     dict(item.get("detail") or item.get("payload") or {}, code=item.get("entity_id"))
                     for item in data.get("positions", [])
@@ -739,7 +741,9 @@ class Client(Preferences, Pet):
                 self.launch("market")
             quotes = {q["code"]: q for q in data.get("pool", [])}
             self.watch = [dict(w, **quotes.get(w["code"], {})) for w in data.get("watchlist", [])]
-            if snap and time.time() - snap["ts"] < 240:
+            if hub_mode:
+                self.pos_error = ""
+            elif snap and time.time() - snap["ts"] < 240:
                 self.positions = snap["positions"]
                 self.pos_error = ""
             elif not self.catching_up:
@@ -772,7 +776,7 @@ class Client(Preferences, Pet):
                 )
                 self.catching_up = feed["more"]
             else:
-                self.sync_status = "补发暂不可用" if data.get("feed_error") else "旧服务端仅返回最近 80 条"
+                self.sync_status = "消息已同步 (中台)" if hub_mode else ("补发暂不可用" if data.get("feed_error") else "旧服务端仅返回最近 80 条")
                 self.ingest(live, bool(previous_error))
         self.render()
 

@@ -94,6 +94,19 @@ class MenuTests(unittest.TestCase):
                 app.menu.invoke("持仓交易 (建仓/买卖)")
                 self.assertIsNotNone(app.trade)
                 app.close("trade")
+                app.store.hub_token = "tok"
+                app.open_center()
+                app.receive("state", {
+                    "trading_session": True,
+                    "market_status": "盘中",
+                    "last_scan": "14:30:00",
+                    "alerts": [],
+                    "reports": [],
+                    "positions": [{"entity_id": "601939", "detail": {"code": "601939", "name": "建设银行", "shares": 800, "buy_price": 12.44, "current_price": 11.52, "day_pct": 0.17, "pnl_pct": -7.43, "quote_status": "live", "corporate_action_status": "ready"}}],
+                    "reviews": [],
+                }, "")
+                self.assertIn("账户盈亏", app.info.cget("text"))
+                app.close("center")
                 self.assertEqual(popup.call_count, 2)
                 app.menu.invoke("开启自由活动")
                 self.assertTrue(client.Store(app.store.path).cfg["roaming"])
