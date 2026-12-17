@@ -17,6 +17,7 @@ from activity import Activity, fit, work_area
 from buddy import KEY, Buddy
 from companion import signal
 from life import Life, outfit
+from pet_sync import PetSync, read_marks, receipt_key
 from pet_data import (
     CST,
     RISK,
@@ -98,7 +99,7 @@ class Client(Preferences, Pet):
         self.checked = "尚未检测"
         self.sync_status = "等待连接"
         self.next_minute = time.monotonic() + 60
-        self.life = Life(store.life)
+        self.reset_sync()
         self.updater = Updater()
         self.closing = False
         self.report_status = "等待连接"
@@ -181,6 +182,22 @@ class Client(Preferences, Pet):
         self.hide_tip()
         self.tick()
         self.pump()
+
+    def reset_sync(self):
+        self.pet_sync = PetSync(self.store)
+        self.life = Life(self.store.life, self.store.device if self.store.sync_diary else None)
+
+    def sync_tick(self, now):
+        if self.pet_sync.poll(now):
+            if self.life.days is not self.store.life["days"]:
+                self.life = Life(self.store.life, self.store.device)
+                if self.journal:
+                    self.refresh_journal()
+            self.save()
+            self.badge()
+            if self.target and self.target.get("read"):
+                self.hide_tip()
+            self.render()
 
     def save(self):
         try:
@@ -393,6 +410,7 @@ class Client(Preferences, Pet):
 
     def refresh(self):
         self.next_poll = self.next_market = 0
+        self.pet_sync.next = 0
 
     def toggle(self, key):
         self.cfg[key] = not self.cfg[key]
@@ -626,6 +644,10 @@ class Client(Preferences, Pet):
         except (OSError, ValueError, TypeError, KeyError, AttributeError, tk.TclError):
             self.buddy.sample_error = True
         try:
+            self.sync_tick(now)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError, tk.TclError):
+            self.pet_sync.fail("无法合并本机数据", now)
+        try:
             if any(now - start > 45 for start in getattr(self, "request_started", {}).values()):
                 self.generation += 1
                 self.busy.clear()
@@ -710,6 +732,10 @@ class Client(Preferences, Pet):
                     detail.setdefault("name", detail.get("name") or ev.get("source"))
                     detail.setdefault("signal", detail.get("signal") or ev.get("summary"))
                     detail.setdefault("kind", detail.get("kind") or ev.get("event_type", "").removeprefix("stock."))
+                    if ev.get("event_type") == "stock.brief":
+                        detail.setdefault("report_day", detail.get("day") or detail.get("trading_date"))
+                    if not detail.get("event_ts") and ev.get("occurred_at"):
+                        detail["event_ts"] = datetime.fromisoformat(ev["occurred_at"]).timestamp()
                     converted_alerts.append(detail)
                 data = {
                     **data,
@@ -763,6 +789,8 @@ class Client(Preferences, Pet):
             )
             feed = data.get("feed")
             live = data["alerts"] + data.get("reports", [])
+            for report in data.get("reports", []):
+                report.setdefault("report_day", report.get("day") or report.get("trading_date"))
             if feed:
                 self.store.gap |= bool(feed["gap"])
                 self.sync_status = (
@@ -789,10 +817,13 @@ class Client(Preferences, Pet):
     def ingest(self, alerts, reconnected=False, replay=False, cursor=None):
         before = len(self.store.rows)
         new = self.store.merge(alerts)
-        fresh = live_alerts(new, time.time(), recovering=reconnected or replay)
+        self.pet_sync.apply_reads(new)
+        fresh = live_alerts([a for a in new if not a["read"]], time.time(), recovering=reconnected or replay)
         if fresh:
             row = self.life.row
             row["alerts"] = row.get("alerts", 0) + len(fresh)
+            if self.store.sync_diary:
+                row.setdefault("notices", []).extend(receipt_key(a) for a in fresh)
         recent = {a["kind"] for a in fresh}
         priority = any(urgent(a) for a in fresh)
         now = time.monotonic()
@@ -886,7 +917,7 @@ class Client(Preferences, Pet):
         return w
 
     def configure(self):
-        w = self.window("settings", "小满 · 连接设置", 465, 455)
+        w = self.window("settings", "小满 · 连接设置", 490, 525)
         label(w, "连接到 zZhuan 中台或股票监控服务", size=13).pack(pady=10)
         fields = []
         for title, value in zip(
@@ -907,6 +938,16 @@ class Client(Preferences, Pet):
             justify="left",
         ).pack(pady=6)
 
+        group = tk.LabelFrame(w, text="多电脑同步 · 使用同一中台账号", bg=PAPER, fg=INK)
+        group.pack(fill="x", padx=16)
+        reads = tk.BooleanVar(w, self.store.sync_reads)
+        diary = tk.BooleanVar(w, self.store.sync_diary)
+        for title, var in (("同步行情已读、简报与风险确认", reads),
+                           ("同步日记、成长经验和计划名称", diary)):
+            tk.Checkbutton(group, text=title, variable=var, bg=PAPER, font=(FONT, 10)).pack(anchor="w")
+        label(group, "会合并已有记录，含陪伴和专注时段。关闭后保留两端数据。", GREEN, 9,
+              wraplength=420, justify="left").pack(anchor="w", padx=5, pady=3)
+
         def apply():
             try:
                 server = address(fields[0].get())
@@ -918,37 +959,58 @@ class Client(Preferences, Pet):
                     raise ValueError("账户本金不能为负数")
                 if any(auth) and (not all(auth) or not server.startswith("https://")):
                     raise ValueError("令牌需完整填写并使用 HTTPS")
-                changed = server != self.cfg["server"] or bool(hub_token) != bool(self.store.hub_token)
+                changed = server != self.cfg["server"] or hub_token != self.store.hub_token
+                if (reads.get() or diary.get()) and (not hub_token or not server.startswith("https://")):
+                    raise ValueError("多电脑同步需要 HTTPS 中台地址和中台 Token")
+                if server != self.cfg["server"] and hub_token and hub_token == self.store.hub_token:
+                    raise ValueError("更换服务地址时请先清空原中台 Token")
                 if changed and any(auth) and any(a and a == b for a, b in zip(auth, self.store.auth)):
                     raise ValueError("更换服务地址时请先清空原令牌")
             except ValueError as ex:
                 messagebox.showerror("无法保存", str(ex), parent=w)
                 return
             if changed:
-                if self.store.rows and not messagebox.askyesno(
-                    "切换服务", "切换地址会清空旧服务的本地消息记录，继续吗？", parent=w
-                ):
-                    return
+                if self.store.hub_token and (reads.get() or diary.get()):
+                    if not messagebox.askyesno("更换中台账号", "确认将所选本机数据合并到新账号？", parent=w):
+                        return
+                migrated = {}
+                if self.store.rows or self.store.receipts:
+                    prompt = "切换后会清空旧服务的本地消息。"
+                    if reads.get():
+                        choice = messagebox.askyesnocancel(
+                            "迁移已读标记", prompt + "\n新旧服务对应同一股票账号吗？\n"
+                            "是：迁移已读和风险确认标记。\n否：清空标记。\n取消：保留当前连接。", parent=w)
+                        if choice is None:
+                            return
+                        if choice:
+                            migrated = {**self.store.receipts, **read_marks(self.store.rows)}
+                    elif not messagebox.askyesno("切换服务", prompt + "继续吗？", parent=w):
+                        return
                 self.store.rows.clear()
+                self.store.receipts = migrated
                 self.catching_up = False
                 self.store.cursor = ""
                 self.store.gap = False
                 self.store.feeds.clear()
                 self.close("detail")
                 self.close("center")
-                self.positions, self.indices, self.watch = [], [], []
+                self.positions, self.indices, self.watch, self.reviews, self.trades = [], [], [], [], []
                 self.mood = Mood(self.cfg)
                 self.badge()
             self.cfg["server"] = server
             self.cfg["account_capital"] = capital
             self.store.hub_token = hub_token
             self.store.auth = auth
+            self.store.sync_reads = reads.get()
+            self.store.sync_diary = diary.get()
+            self.reset_sync()
             self.buddy.invalidate()
             if self.studio:
                 self.buddy.render_news()
             self.save()
             self.generation += 1
             self.busy.clear()
+            getattr(self, "request_started", {}).clear()
             self.close("settings")
             self.error = "正在连接…"
             self.hide_tip()
@@ -1043,6 +1105,7 @@ class Client(Preferences, Pet):
         self.changed()
 
     def changed(self):
+        self.pet_sync.next = 0
         self.save()
         self.badge()
         self.update_mood()

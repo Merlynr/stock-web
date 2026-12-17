@@ -1,7 +1,7 @@
-"""Local, day-bounded companionship diary. No raw activity or stock text."""
+"""Day-bounded companionship diary. Optional slot markers support multi-device merging."""
 
 from collections import Counter
-from datetime import date
+from datetime import date, datetime
 
 TREE = {
     "专注力": ("code", "pair", "terminal", "server", "bug", "commit", "build", "success", "study", "research", "puzzle", "book", "paper", "chart"),
@@ -24,7 +24,8 @@ def outfit(choice, day):
 
 
 class Life:
-    def __init__(self, data):
+    def __init__(self, data, device=None):
+        self.device = device
         self.data = data
         self.days = data.setdefault("days", {})
         self.today = None
@@ -42,16 +43,31 @@ class Life:
                 self.days.pop(key)
         self.row = self.days[self.today]
 
+    def mark_slot(self, key, period):
+        if not self.device:
+            return True
+        now = datetime.now()
+        bit = 1 << ((now.hour * 60 + now.minute) // period)
+        slots = int(self.row.get(key, "0"), 16)
+        self.row[key] = format(slots | bit, "x")
+        return not slots & bit
+
     def record(self, event):
+        if event == "minute" and not self.mark_slot("slots", 1):
+            return
+        if event == "pet" and self.device:
+            counts = self.row.setdefault("touches", {})
+            counts[self.device] = counts.get(self.device, 0) + 1
         if event.startswith("plan:"):
             plans = self.data.setdefault("plans", {})
             name = event[5:]
             today = self.today
             history = plans.setdefault(name, [])
-            if today not in history:
-                history.append(today)
-                self.data["xp"] = self.data.get("xp", 0) + 5
-                self.gain("自律力", 5, daily_cap=30)
+            if today in history:
+                return
+            history.append(today)
+            self.data["xp"] = self.data.get("xp", 0) + 5
+            self.gain("自律力", 5, daily_cap=30)
             self.row.setdefault("plans", {})[name] = True
             streaks = self.data.setdefault("streaks", {})
             previous = plans[name][-2] if len(plans[name]) > 1 else ""
@@ -63,10 +79,10 @@ class Life:
             self.data["best_streak"] = max(self.data.get("best_streak", 0), streaks[name])
         elif event == "minute" and self.row["minutes"] < 180:
             self.data["xp"] = self.data.get("xp", 0) + 1
-            self.gain("陪伴力", 1, daily_cap=180)
+            self.gain("陪伴力", 1, daily_cap=186)
         elif event == "pet" and self.row["pets"] < 3:
             self.data["xp"] = self.data.get("xp", 0) + 2
-            self.gain("陪伴力", 2, daily_cap=6)
+            self.gain("陪伴力", 2, daily_cap=186)
         if event == "pet":
             self.row["pets"] += 1
         elif event == "minute":
@@ -103,7 +119,7 @@ class Life:
         earned = self.row.setdefault("branch_xp", {}).get(branch, 0)
         points = min(seconds // 300, max(0, cap - earned))
         changed = False
-        if points:
+        if points and self.mark_slot("focus_slots", 5):
             self.gain(branch, points, cap)
             self.data["xp"] = self.data.get("xp", 0) + points
             changed = True
@@ -112,7 +128,7 @@ class Life:
             before = career_xp.get(career, 0)
             daily = self.row.setdefault("career_xp", {})
             add = min(seconds // 300, max(0, cap - daily.get(career, 0)))
-            if add:
+            if add and self.mark_slot("code_slots" if career == "程序员" else "study_slots", 5):
                 daily[career] = daily.get(career, 0) + add
                 career_xp[career] = before + add
                 changed = True

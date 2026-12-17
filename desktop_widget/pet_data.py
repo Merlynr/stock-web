@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import zlib
+from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib import error, parse, request
@@ -159,6 +160,9 @@ class Store:
         self.cfg = DEFAULT.copy()
         self.auth = ["", ""]
         self.hub_token = ""
+        self.device = uuid4().hex
+        self.sync_reads = self.sync_diary = False
+        self.receipts = {}
         self.rows = []
         self.cursor = ""
         self.gap = False
@@ -225,6 +229,10 @@ class Store:
                     self.feeds = vault.get("feeds", [])
                     self.auth = vault["auth"]
                     self.hub_token = str(vault.get("hub_token") or "")
+                    self.device = vault.get("device") or self.device
+                    self.sync_reads = vault.get("sync_reads") is True
+                    self.sync_diary = vault.get("sync_diary") is True
+                    self.receipts = vault.get("receipts", {})
                     self.rows = vault["rows"]
                     self.cursor = vault.get("cursor", "")
                     self.gap = vault.get("gap", False)
@@ -236,6 +244,10 @@ class Store:
             server=self.cfg["server"],
             auth=self.auth,
             hub_token=self.hub_token,
+            device=self.device,
+            sync_reads=self.sync_reads,
+            sync_diary=self.sync_diary,
+            receipts=self.receipts,
             rows=self.rows,
             cursor=self.cursor,
             gap=self.gap,
@@ -280,8 +292,10 @@ class Store:
             current = getattr(self, name)
             current.clear()
             current.update(getattr(other, name))
-        for name in ("auth", "rows", "cursor", "gap", "feeds"):
+        for name in ("auth", "hub_token", "rows", "cursor", "gap", "feeds", "receipts"):
             setattr(self, name, getattr(other, name))
+        self.sync_reads = self.sync_diary = False
+        self.device = uuid4().hex
         self.save()
 
     def merge(self, alerts, now=None):
@@ -310,7 +324,7 @@ class Store:
                 key = f"{a['kind']}:{a['report_day']}"
                 old = existing.get(key)
                 if old and ts > old["received"]:
-                    old.update(a, received=ts, time=datetime.fromtimestamp(ts, CST).strftime("%H:%M:%S"))
+                    old.update(a, id=key, read=old["read"], received=ts, time=datetime.fromtimestamp(ts, CST).strftime("%H:%M:%S"))
                     self.report_updated = True
             if a.get("uid") in uids:
                 continue

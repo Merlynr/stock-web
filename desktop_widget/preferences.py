@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from buddy import FONT, GREEN, INK, PAPER, button, text
 from companion import LABELS
-from life import MILESTONES, OUTFITS, TREE, Life
+from life import MILESTONES, OUTFITS, TREE
 from sounds import chime
 from pet_data import DEFAULT, Mood
 from shell_ui import fullscreen, startup
@@ -217,6 +217,7 @@ class Preferences:
         def refresh(event=None):
             if event:
                 self.life.record(event)
+                self.pet_sync.next = 0
                 self.save()
             xp = self.life.data.get("xp", 0)
             stats.set(f"Lv.{1 + xp // 60}   ·   总经验 {xp}   ·   下一级 {xp % 60}/60   ·   陪伴 {self.life.data.get('visits', 0)} 天")
@@ -247,11 +248,13 @@ class Preferences:
             name = plan.get().strip()
             if name and name != "输入已完成的计划，例如：收盘复盘":
                 self.life.record("plan:" + name[:32])
+                self.pet_sync.next = 0
                 self.save()
                 plan.delete(0, "end")
             refresh()
 
         button(planrow, "计划打卡 +5 XP", check_plan).pack(side="right")
+        self.refresh_journal = refresh
         for label, fn in (("今日已复盘", lambda: refresh("review")), ("刷新", refresh)):
             button(actions, label, fn).pack(side="left", padx=4)
         refresh()
@@ -276,7 +279,12 @@ class Preferences:
         except Exception:
             messagebox.showerror("无法导入", "文件无效或不属于当前 Windows 账户，原数据未被替换。", parent=self.options)
             return
-        self.life = Life(self.store.life)
+        self.reset_sync()
+        self.close("detail")
+        self.close("center")
+        self.close("journal")
+        self.close("settings")
+        self.badge()
         self.generation += 1
         self.busy.clear()
         getattr(self, "request_started", {}).clear()
@@ -424,6 +432,7 @@ class Preferences:
                 + (self.error or self.status)
                 + "\n"
                 + self.sync_status
+                + "\n多电脑同步  " + self.pet_sync.status
             )
             update_status.set(self.updater.status)
             if notes.get("1.0", "end-1c") != self.updater.notes:

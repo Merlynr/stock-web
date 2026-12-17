@@ -122,7 +122,7 @@ class Buddy:
                 self.sample_error = True
             self.routine.observe(mode, dt, self.cfg["learn"])
             if self.cfg["sense"] and self.routine.current and self.routine.elapsed % 300 < SAMPLE_SECONDS:
-                if self.app.life.activity(self.routine.current, SAMPLE_SECONDS):
+                if self.app.life.activity(self.routine.current, 300):
                     self.app.save()
             if self.cfg["learn"] and now >= self.next_save:
                 self.routine.prune(dt)
