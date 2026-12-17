@@ -158,7 +158,10 @@ class PetSyncTests(unittest.TestCase):
         self.addCleanup(root.destroy)
         self.a.sync_diary = self.a.sync_reads = False
         self.a.auth = ["", ""]
-        with patch.object(client.Client, "launch"):
+        self.a.cfg["server"] = "https://hub.example.invalid"
+        # Keep Tk from starting an independent poll during nested window events.
+        # This test drives the actual worker and consumes its queue explicitly.
+        with patch.object(client.Client, "pump"), patch("pet_sync.fetch") as get:
             app = client.Client(root, self.a)
             app.configure()
             app.settings.update_idletasks()
@@ -176,14 +179,15 @@ class PetSyncTests(unittest.TestCase):
             remote = ps.snapshot(self.b.life)
             response = dict(receipts={ps.receipt_key(self.a.rows[0]): int(time.time())}, cursor=1,
                             more=False, diary=remote, diary_version=ps.fingerprint(remote))
-            with patch("pet_sync.fetch", return_value=response) as get:
-                app.sync_tick(100)
-                for _ in range(100):
-                    time.sleep(.005)
-                    app.sync_tick(100.1)
-                    if not app.pet_sync.inflight:
-                        break
-                get.assert_called_once()
+            get.return_value = response
+            app.sync_tick(100)
+            self.assertIsNotNone(app.pet_sync.inflight, app.pet_sync.status)
+            deadline = time.monotonic() + 5
+            while app.pet_sync.inflight is not None and time.monotonic() < deadline:
+                time.sleep(.01)
+                app.sync_tick(100.1)
+            self.assertIsNone(app.pet_sync.inflight, app.pet_sync.status)
+            get.assert_called_once()
             self.assertFalse(self.a.pending())
             self.assertIn("remote", app.life.row["plans"])
             app.life.record("pet")

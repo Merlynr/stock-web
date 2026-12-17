@@ -2,7 +2,7 @@
 
 Windows x64 便携版。将 dist 里的 Xiaoman.exe 和 Xiaoman.json 放在同一个可写文件夹，双击 EXE 即可。无需安装 Python、Pillow 或其他运行库。启动时会在系统临时目录解包，正常退出后清理。升级时只换 EXE，保留自己的配置文件。
 
-## v2.2.16 多电脑同步
+## v2.2.17 多电脑同步
 
 右键「连接设置」，在各台电脑填写同一 HTTPS zZhuan 中台地址和同一个人 Token。中台需升级并给桌宠凭据增加 `pet:sync` 权限，允许读取 `stock-web` 和 `personal` 数据。直连 stock-web 仍使用本地记录。可先在「设置中心 → 连接诊断」备份，各端无需互相拷贝配置文件。
 
