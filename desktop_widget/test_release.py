@@ -68,7 +68,7 @@ class Replay(unittest.TestCase):
                 life.record("pet")
         self.assertEqual(data["visits"], 10)
         self.assertEqual(data["review"], 10)
-        self.assertIn("青年牛", life.describe("idle")[0])
+        self.assertIn("探耳", life.describe("idle")[0])
         self.assertIn("七日复盘", life.describe("idle")[1])
         self.assertIn("摸头 2 次", life.diary({}, {}))
         self.assertEqual(outfit("自动", date(2027, 5, 20)), "生日帽")
