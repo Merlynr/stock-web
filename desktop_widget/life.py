@@ -13,6 +13,7 @@ CAREERS = {
     "备考公": ("study", "research", "puzzle", "book"),
 }
 MILESTONES = ((0, "种子"), (10, "萌芽"), (40, "新枝"), (100, "成树"), (240, "繁茂"))
+EARLY_STAGES = ((0, "绒团"), (7, "探耳"), (30, "月牙"), (100, "追风"), (180, "麦穗"))
 
 OUTFITS = ("自动", "原装", "程序员眼镜", "机械键盘", "学者眼镜", "学士帽", "财神帽", "生日帽", "冬日帽")
 
@@ -42,6 +43,45 @@ class Life:
             if key != self.today:
                 self.days.pop(key)
         self.row = self.days[self.today]
+        self._ensure_first_met(day)
+
+    def _ensure_first_met(self, fallback_day=None):
+        raw = self.data.get("first_met")
+        if isinstance(raw, str) and raw:
+            try:
+                date.fromisoformat(raw)
+                return raw
+            except ValueError:
+                pass
+        earliest = min(self.days) if self.days else str(fallback_day or date.today())
+        self.data["first_met"] = earliest
+        return earliest
+
+    def met_days(self, today=None):
+        first_met = self._ensure_first_met(today)
+        try:
+            start = date.fromisoformat(first_met)
+        except ValueError:
+            return 0
+        if today is None:
+            ref = date.fromisoformat(self.today) if self.today else date.today()
+        elif isinstance(today, str):
+            ref = date.fromisoformat(today)
+        else:
+            ref = today
+        return max(0, (ref - start).days)
+
+    def growth_stage(self, today=None):
+        days = self.met_days(today)
+        idx = 0
+        name = EARLY_STAGES[0][1]
+        for i, (threshold, label) in enumerate(EARLY_STAGES):
+            if days >= threshold:
+                idx, name = i, label
+        return idx, name
+
+    def total_xp(self):
+        return self.data.get("xp", 0) + self.data.get("explore_xp", 0)
 
     def mark_slot(self, key, period):
         if not self.device:
@@ -184,7 +224,7 @@ class Life:
     def describe(self, mode):
         visits = self.data["visits"]
         affinity, visit_points, pet_points, minute_points = self.affinity_breakdown()
-        stage = "小牛" if visits < 7 else "青年牛" if visits < 30 else "成熟牛"
+        _, stage = self.growth_stage()
         mood = {
             "bell": "警觉",
             "eat": "有点担心",

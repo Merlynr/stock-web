@@ -89,7 +89,7 @@ class MenuTests(unittest.TestCase):
                     # Windows delivers the selected command after tk_popup returns.
                     app.menu.invoke("连接设置")
                     self.assertIsNotNone(app.settings)
-                    self.assertEqual(app.menu.index("end"), 18)
+                    self.assertEqual(app.menu.index("end"), 19)
                     app.close("settings")
                 app.menu.invoke("持仓交易 (建仓/买卖)")
                 self.assertIsNotNone(app.trade)
@@ -185,3 +185,116 @@ class QuietBehaviorTests(unittest.TestCase):
         row = {"shares": 100, "buy_price": 12.44, "current_price": 11.62, "dividend_cash": 20.1}
         self.assertIsNone(portfolio([{**row, "quote_status": "stale"}]))
         self.assertAlmostEqual(portfolio([{**row, "quote_status": "live"}])[0], -61.9)
+
+
+class TreasureTests(unittest.TestCase):
+    def test_eligibility_daily_cap_and_clock_rollback(self):
+        from desktop_widget.treasure import TreasureHunt
+
+        life_data = {}
+        hunt = TreasureHunt(life_data)
+        hunt.state["enabled"] = True
+        self.assertFalse(hunt.can_start_reward_hunt("2026-12-18")[0])
+        for _ in range(30):
+            hunt.record_presence_minute(active=True)
+        self.assertTrue(hunt.can_start_reward_hunt("2026-12-18")[0])
+        for _ in range(3):
+            for _ in range(30):
+                hunt.record_presence_minute(active=True)
+            res = hunt.start_hunt(today="2026-12-18")
+            self.assertNotIn(res["kind"], ("blocked", "sightsee"))
+        for _ in range(30):
+            hunt.record_presence_minute(active=True)
+        self.assertFalse(hunt.can_start_reward_hunt("2026-12-18")[0])
+        self.assertEqual(hunt.start_hunt(today="2026-12-18")["kind"], "sightsee")
+        # Clock rollback freezes reward progress
+        self.assertFalse(hunt.can_start_reward_hunt("2026-12-17")[0])
+        self.assertEqual(hunt.start_hunt(today="2026-12-17")["kind"], "sightsee")
+
+    def test_three_tier_pity_and_duplicate_stardust(self):
+        import random
+        from desktop_widget.treasure import DUPLICATE_STARDUST, ITEMS, TreasureHunt
+
+        life_data = {}
+        hunt = TreasureHunt(life_data, rng=random.Random(0))
+        hunt.state["enabled"] = True
+        hunt.state["ready"] = True
+        hunt.state["pity"]["any_accessory"] = 4
+        with unittest.mock.patch.object(hunt.rng, "randrange", return_value=0):
+            res = hunt.start_hunt(today="2026-12-18")
+        self.assertIn(res["kind"], ("accessory", "duplicate"))
+        self.assertEqual(hunt.state["pity"]["any_accessory"], 0)
+
+        # Rare-or-above pity at 39 misses
+        hunt.state["daily_attempts"] = 0
+        hunt.state["ready"] = True
+        hunt.state["pity"]["rare_or_above"] = 39
+        with unittest.mock.patch.object(hunt.rng, "randrange", return_value=0):
+            res = hunt.start_hunt(today="2026-12-18")
+        self.assertIn(res["rarity"], ("rare", "legendary"))
+        self.assertEqual(hunt.state["pity"]["rare_or_above"], 0)
+
+        # Legendary pity at 199 misses
+        hunt.state["daily_attempts"] = 0
+        hunt.state["ready"] = True
+        hunt.state["pity"]["legendary"] = 199
+        res = hunt.start_hunt(today="2026-12-18")
+        self.assertEqual(res["rarity"], "legendary")
+        self.assertEqual(hunt.state["pity"]["legendary"], 0)
+
+        # Duplicate converts to stardust and resets pity
+        for item in ITEMS:
+            if item["rarity"] == "common":
+                hunt.state["collection"][item["id"]] = {"first_day": "2026-12-18", "count": 1}
+        hunt.state["daily_attempts"] = 0
+        hunt.state["ready"] = True
+        hunt.state["pity"]["any_accessory"] = 4
+        before_dust = hunt.state["stardust"]
+        with unittest.mock.patch.object(hunt.rng, "randrange", return_value=0):
+            res = hunt.start_hunt(today="2026-12-18")
+        self.assertEqual(res["kind"], "duplicate")
+        self.assertEqual(hunt.state["stardust"], before_dust + DUPLICATE_STARDUST["common"])
+        self.assertEqual(hunt.state["pity"]["any_accessory"], 0)
+
+    def test_crafting_and_equip_conflicts(self):
+        from desktop_widget.treasure import CRAFT_COST, TreasureHunt
+
+        life_data = {}
+        hunt = TreasureHunt(life_data)
+        hunt.state["stardust"] = 2000
+        hunt.craft("seed_bag")  # backpack
+        hunt.craft("galaxy_cape")  # cape (conflicts with backpack)
+        hunt.craft("leaf_pin")  # chest
+        hunt.craft("season_crown")  # head
+        self.assertEqual(hunt.state["stardust"], 2000 - CRAFT_COST["fine"] - 2 * CRAFT_COST["legendary"] - CRAFT_COST["common"])
+        self.assertTrue(hunt.toggle_equip("seed_bag"))
+        self.assertTrue(hunt.toggle_equip("galaxy_cape"))
+        self.assertNotIn("seed_bag", hunt.state["equipped"])
+        self.assertIn("galaxy_cape", hunt.state["equipped"])
+        self.assertTrue(hunt.toggle_equip("leaf_pin"))
+        self.assertTrue(hunt.toggle_equip("season_crown"))
+        self.assertEqual(len(hunt.state["equipped"]), 3)
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI & Tk")
+    def test_vault_and_client_backpack_dialog(self):
+        import sys
+        from unittest.mock import patch
+
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
+            import client
+
+        root = client.tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(client.Client, "launch"):
+            path = Path(tmp) / "Xiaoman.json"
+            app = client.Client(root, client.Store(path))
+            app.treasure.state["enabled"] = True
+            app.treasure.state["ready"] = True
+            res = app.start_treasure_hunt(cosmetic=False)
+            self.assertNotIn(res["kind"], ("blocked", "sightsee"))
+            client.open_treasure_dialog(app)
+            self.assertIsNotNone(app.backpack)
+            app.close("backpack")
+            reloaded = pd.Store(path)
+            self.assertEqual(reloaded.life["exploration"]["total_attempts"], 1)

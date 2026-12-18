@@ -13,11 +13,12 @@ from collections import OrderedDict
 from datetime import datetime
 from tkinter import messagebox
 
-from activity import Activity, fit, work_area
+from activity import Activity, current_period, fit, work_area
 from buddy import KEY, Buddy
 from companion import signal
 from life import Life, outfit
 from pet_sync import PetSync, read_marks, receipt_key
+from treasure import TreasureHunt, open_treasure_dialog
 from pet_data import (
     CST,
     RISK,
@@ -87,7 +88,7 @@ class Client(Preferences, Pet):
         self.store = store
         self.cfg = store.cfg
         self.center = self.settings = self.detail = self.trade = None
-        self.studio = self.options = self.journal = None
+        self.studio = self.options = self.journal = self.backpack = None
         self.commands = queue.Queue()
         self.tray = Tray(self.commands)
         self.hidden = self.full_hidden = self.in_full = False
@@ -99,6 +100,8 @@ class Client(Preferences, Pet):
         self.checked = "尚未检测"
         self.sync_status = "等待连接"
         self.next_minute = time.monotonic() + 60
+        self.next_treasure_minute = time.monotonic() + 60
+        self.treasure_queue = []
         self.reset_sync()
         self.updater = Updater()
         self.closing = False
@@ -186,18 +189,49 @@ class Client(Preferences, Pet):
     def reset_sync(self):
         self.pet_sync = PetSync(self.store)
         self.life = Life(self.store.life, self.store.device if self.store.sync_diary else None)
+        self.treasure = TreasureHunt(self.store.life)
 
     def sync_tick(self, now):
         if self.pet_sync.poll(now):
             if self.life.days is not self.store.life["days"]:
                 self.life = Life(self.store.life, self.store.device)
+                self.treasure = TreasureHunt(self.store.life)
                 if self.journal:
                     self.refresh_journal()
+                if self.backpack and hasattr(self, "refresh_backpack"):
+                    self.refresh_backpack()
             self.save()
             self.badge()
             if self.target and self.target.get("read"):
                 self.hide_tip()
             self.render()
+
+    def start_treasure_hunt(self, *, cosmetic=False):
+        res = self.treasure.start_hunt(cosmetic=cosmetic)
+        if res.get("kind") == "blocked":
+            return res
+        self.pet_sync.next = 0
+        self.save()
+        if not self.silent() and not self.snooze and not self.risk_until:
+            self.treasure_queue = [
+                ("explore_find", 2.0, None),
+                ("explore_dig", 4.0, None),
+                ("explore_found", 3.0, (res["title"], res["detail"])),
+            ]
+            self.advance_treasure(time.monotonic())
+        return res
+
+    def advance_treasure(self, now):
+        if not self.treasure_queue:
+            return
+        if self.risk_until or (self.pressed and self.moved) or self.snooze or self.hidden or self.full_hidden:
+            self.treasure_queue.clear()
+            return
+        if not self.activity.action or now >= self.activity.until:
+            scene, duration, tip = self.treasure_queue.pop(0)
+            self.activity.play(scene, now, duration)
+            if tip:
+                self.bubble(tip[0], tip[1])
 
     def save(self):
         try:
@@ -332,6 +366,7 @@ class Client(Preferences, Pet):
             ("小满的情报站", self.open_center),
             ("设置中心", self.open_options),
             ("陪伴日记", self.open_diary),
+            ("寻宝背包", lambda: open_treasure_dialog(self)),
             ("显示小满" if self.hidden else "隐藏到托盘", self.toggle_hidden),
             ("连接设置", self.configure),
             ("持仓交易 (建仓/买卖)", self.open_trade_dialog),
@@ -441,6 +476,7 @@ class Client(Preferences, Pet):
             self.risk_until = 0
             self.update_mood()
         now = time.monotonic()
+        self.advance_treasure(now)
         if not self.pressed and now >= self.bounds_check and self.root.winfo_ismapped():
             self.constrain()
             self.bounds_check = now + 2
@@ -463,10 +499,13 @@ class Client(Preferences, Pet):
                 or self.studio
                 or self.options
                 or self.journal
+                or self.backpack
                 or self.silent()
             ),
             companion="" if self.silent() else self.buddy.pose(now),
             preview=self.buddy.preview if now < self.buddy.preview_until else "",
+            routine=True,
+            risk=bool(self.risk_until and not self.silent()),
         )
         walking = mode in ("walk", "run")
         if walking:
@@ -487,18 +526,23 @@ class Client(Preferences, Pet):
         if mode != self.last_pose:
             self.frame = 0
             self.last_pose = mode
+        stage_idx, _ = self.life.growth_stage(self.life_date())
+        equipped = tuple(self.treasure.state["equipped"])
         key = (
             mode,
             self.frame % 32,
             walking and self.activity.direction < 0,
             outfit(self.cfg["outfit"], self.life_date()),
+            stage_idx,
+            equipped,
         )
         if key not in self.cache:
             from PIL import ImageTk
             from xiaoman import draw_pet
 
             self.cache[key] = ImageTk.PhotoImage(
-                draw_pet(mode, key[1] / 16, self.scale.get(), key[2], key[3]), master=self.root
+                draw_pet(mode, key[1] / 16, self.scale.get(), key[2], key[3], stage=stage_idx, accessories=equipped),
+                master=self.root,
             )
             if len(self.cache) > 96:
                 self.cache.popitem(last=False)
@@ -640,6 +684,24 @@ class Client(Preferences, Pet):
             self.desktop_poll(now)
             if self.closing:
                 return
+            if now >= self.next_treasure_minute:
+                self.next_treasure_minute = now + 60
+                triggered = self.treasure.record_presence_minute(active=not self.snooze)
+                self.save()
+                if (
+                    (triggered or self.treasure.state["ready"])
+                    and self.treasure.state["auto_enabled"]
+                    and not self.silent()
+                    and not self.snooze
+                    and not self.risk_until
+                    and not self.store.pending()
+                    and not self.pressed
+                    and not self.treasure_queue
+                    and current_period().get("auto_explore")
+                ):
+                    ok, _ = self.treasure.can_start_reward_hunt()
+                    if ok:
+                        self.start_treasure_hunt(cosmetic=False)
             self.buddy.poll(now)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, tk.TclError):
             self.buddy.sample_error = True

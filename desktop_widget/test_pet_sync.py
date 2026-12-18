@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import sys
@@ -14,8 +15,10 @@ from desktop_widget.pet_data import Store
 
 class PetSyncTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch("desktop_widget.pet_data.protect", side_effect=lambda data, decrypt=False: data))
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch("desktop_widget.pet_data.protect", side_effect=lambda data, decrypt=False: data))
         self.a, self.b = (Store(self.root / name) for name in ("a.json", "b.json"))
         for store in self.a, self.b:
             store.hub_token = "private-token"
@@ -194,3 +197,45 @@ class PetSyncTests(unittest.TestCase):
             self.assertEqual(self.a.life["days"][self.today]["pets"], 1)
             self.assertTrue(Store(self.a.path).sync_diary)
             app.close("journal")
+
+    def test_extended_exploration_first_met_and_explore_xp_sync(self):
+        from desktop_widget.treasure import TreasureHunt
+
+        self.a.life["first_met"] = "2026-10-01"
+        self.b.life["first_met"] = "2026-09-15"
+        self.a.life["explore_xp"] = 16
+        self.b.life["explore_xp"] = 24
+
+        ha = TreasureHunt(self.a.life)
+        hb = TreasureHunt(self.b.life)
+        ha.state["stardust"] = 10
+        ha.state["total_attempts"] = 2
+        ha.state["last_day"] = self.today
+        ha.state["daily_attempts"] = 1
+        ha.state["collection"]["leaf_pin"] = {"first_day": self.today, "count": 1}
+        ha.state["equipped"] = ["leaf_pin"]
+
+        hb.state["stardust"] = 25
+        hb.state["total_attempts"] = 5
+        hb.state["last_day"] = self.today
+        hb.state["daily_attempts"] = 2
+        hb.state["collection"]["seed_bag"] = {"first_day": self.today, "count": 1}
+
+        snap_a = ps.snapshot(self.a.life)
+        snap_b = ps.snapshot(self.b.life)
+        merged = ps.join_diaries(snap_a, snap_b)
+        self.assertEqual(merged["first_met"], "2026-09-15")
+        self.assertEqual(merged["explore_xp"], 24)
+        self.assertEqual(merged["exploration"]["stardust"], 25)
+        self.assertEqual(merged["exploration"]["total_attempts"], 5)
+        self.assertEqual(merged["exploration"]["attempts"], 2)
+        self.assertEqual(merged["exploration"]["collection"], {"leaf_pin": 1, "seed_bag": 1})
+        self.assertEqual(merged["exploration"]["equipped"], {"chest": "leaf_pin"})
+
+        restored = {}
+        ps.restore(restored, merged)
+        self.assertEqual(restored["first_met"], "2026-09-15")
+        self.assertEqual(restored["explore_xp"], 24)
+        self.assertIn("leaf_pin", restored["exploration"]["collection"])
+        self.assertIn("seed_bag", restored["exploration"]["collection"])
+        self.assertEqual(restored["exploration"]["equipped"], ["leaf_pin"])

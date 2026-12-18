@@ -10,8 +10,10 @@ from datetime import date
 
 if __package__:
     from .pet_data import category, diagnose, fetch, retry_delay, urgent
+    from .treasure import ITEM_BY_ID, MAX_EQUIPPED, normalize_exploration
 else:
     from pet_data import category, diagnose, fetch, retry_delay, urgent
+    from treasure import ITEM_BY_ID, MAX_EQUIPPED, normalize_exploration
 
 PATH = "/v1/integrations/stock-web/pet-sync"
 COUNTS = ("minutes", "pets", "alerts", "focus", "code", "study")
@@ -82,6 +84,66 @@ def day_values(day):
     return row, score
 
 
+def _wire_exploration(raw):
+    if not isinstance(raw, dict):
+        return None
+    exp = normalize_exploration(raw)
+    has_data = (
+        exp["daily_attempts"] > 0
+        or exp["total_attempts"] > 0
+        or exp["stardust"] > 0
+        or any(exp["pity"].values())
+        or bool(exp["collection"])
+        or bool(exp["equipped"])
+    )
+    if not has_data:
+        return None
+    out = {
+        "attempts": exp["daily_attempts"],
+        "total_attempts": exp["total_attempts"],
+        "stardust": exp["stardust"],
+        "pity": dict(exp["pity"]),
+        "collection": {k: int(v.get("count", 1)) for k, v in exp["collection"].items()},
+        "equipped": {ITEM_BY_ID[iid]["slot"]: iid for iid in exp["equipped"] if iid in ITEM_BY_ID},
+    }
+    if exp["last_day"]:
+        out["last_day"] = exp["last_day"]
+    return out
+
+
+def _join_exploration(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    a_day = a.get("last_day") or ""
+    b_day = b.get("last_day") or ""
+    if a_day == b_day:
+        last_day = a_day
+        attempts = max(int(a.get("attempts") or 0), int(b.get("attempts") or 0))
+    elif a_day > b_day:
+        last_day = a_day
+        attempts = int(a.get("attempts") or 0)
+    else:
+        last_day = b_day
+        attempts = int(b.get("attempts") or 0)
+    a_pity, b_pity = a.get("pity") or {}, b.get("pity") or {}
+    pity = {k: max(int(a_pity.get(k) or 0), int(b_pity.get(k) or 0)) for k in a_pity.keys() | b_pity.keys()}
+    a_col, b_col = a.get("collection") or {}, b.get("collection") or {}
+    collection = {k: max(int(a_col.get(k) or 0), int(b_col.get(k) or 0)) for k in a_col.keys() | b_col.keys()}
+    out = {
+        "attempts": attempts,
+        "total_attempts": max(int(a.get("total_attempts") or 0), int(b.get("total_attempts") or 0)),
+        "stardust": max(int(a.get("stardust") or 0), int(b.get("stardust") or 0)),
+        "pity": pity,
+        "collection": collection,
+        "equipped": dict(a["equipped"]) if "equipped" in a else dict(b.get("equipped") or {}),
+    }
+    if last_day:
+        out["last_day"] = last_day
+    return out
+
+
 def snapshot(data):
     days = {key: wire_day(row) for key, row in data["days"].items()}
     past = Counter({k: data.get(k, 0) for k in ("visits", "plan", "review", "xp")})
@@ -90,7 +152,17 @@ def snapshot(data):
     for day in days.values():
         past.subtract(day_values(day)[1])
     plans = {k: sorted(set(v)) for k, v in data.get("plans", {}).items()}
-    return {"days": days, "past": dict(+past), "plans": plans}
+    doc = {"days": days, "past": dict(+past), "plans": plans}
+    first_met = data.get("first_met")
+    if isinstance(first_met, str) and len(first_met) == 10:
+        doc["first_met"] = first_met
+    explore_xp = int(data.get("explore_xp") or 0)
+    if explore_xp > 0:
+        doc["explore_xp"] = explore_xp
+    exploration = _wire_exploration(data.get("exploration"))
+    if exploration is not None:
+        doc["exploration"] = exploration
+    return doc
 
 
 def join_day(a, b):
@@ -120,7 +192,17 @@ def join_diaries(a, b):
         del days[key]
     plans = {k: sorted(set(a["plans"].get(k, [])) | set(b["plans"].get(k, [])))
              for k in a["plans"].keys() | b["plans"].keys()}
-    return {"days": days, "past": dict(archives[0] | archives[1]), "plans": plans}
+    out = {"days": days, "past": dict(archives[0] | archives[1]), "plans": plans}
+    dates = [d for d in (a.get("first_met"), b.get("first_met")) if isinstance(d, str) and len(d) == 10]
+    if dates:
+        out["first_met"] = min(dates)
+    explore_xp = max(int(a.get("explore_xp") or 0), int(b.get("explore_xp") or 0))
+    if explore_xp > 0:
+        out["explore_xp"] = explore_xp
+    exploration = _join_exploration(a.get("exploration"), b.get("exploration"))
+    if exploration is not None:
+        out["exploration"] = exploration
+    return out
 
 
 def restore(data, doc):
@@ -141,6 +223,38 @@ def restore(data, doc):
     data.update(days=days, plans=doc["plans"], streaks=streaks, best_streak=best,
                 branches={k: totals[k] for k in BRANCHES}, career_xp={k: totals[k] for k in CAREERS},
                 **{k: totals[k] for k in ("visits", "plan", "review", "xp")})
+    if isinstance(doc.get("first_met"), str) and len(doc["first_met"]) == 10:
+        existing_fm = data.get("first_met")
+        if isinstance(existing_fm, str) and len(existing_fm) == 10:
+            data["first_met"] = min(existing_fm, doc["first_met"])
+        else:
+            data["first_met"] = doc["first_met"]
+    if "explore_xp" in doc:
+        data["explore_xp"] = max(0, int(doc.get("explore_xp") or 0))
+    if isinstance(doc.get("exploration"), dict):
+        remote_exp = doc["exploration"]
+        exp = normalize_exploration(data.get("exploration"))
+        if isinstance(remote_exp.get("last_day"), str) and len(remote_exp["last_day"]) == 10:
+            exp["last_day"] = remote_exp["last_day"]
+        exp["daily_attempts"] = max(0, min(3, int(remote_exp.get("attempts") or 0)))
+        exp["total_attempts"] = max(0, int(remote_exp.get("total_attempts") or 0))
+        exp["stardust"] = max(0, int(remote_exp.get("stardust") or 0))
+        if isinstance(remote_exp.get("pity"), dict):
+            for k in ("any_accessory", "rare_or_above", "legendary"):
+                if k in remote_exp["pity"]:
+                    exp["pity"][k] = max(0, int(remote_exp["pity"][k] or 0))
+        if isinstance(remote_exp.get("collection"), dict):
+            for iid, cnt in remote_exp["collection"].items():
+                if iid in ITEM_BY_ID:
+                    prev = exp["collection"].get(iid) or {}
+                    exp["collection"][iid] = {
+                        "first_day": prev.get("first_day", ""),
+                        "count": max(int(prev.get("count") or 1), int(cnt or 1)),
+                    }
+        if isinstance(remote_exp.get("equipped"), dict):
+            eq = [iid for iid in remote_exp["equipped"].values() if iid in exp["collection"]]
+            exp["equipped"] = eq[:MAX_EQUIPPED]
+        data["exploration"] = exp
 
 
 def fingerprint(doc):
