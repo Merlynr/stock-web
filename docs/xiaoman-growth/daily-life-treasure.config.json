@@ -1,0 +1,395 @@
+{
+  "schema_version": 1,
+  "status": "design_only",
+  "runtime_integration": false,
+  "date": "2026-12-18",
+  "description": "小满日常作息与寻宝参考参数，尚无正式客户端加载器",
+  "schedule": {
+    "timezone": "device",
+    "interval": "start_inclusive_end_exclusive",
+    "periods": [
+      {
+        "id": "morning",
+        "start": "06:00",
+        "end": "09:00",
+        "action": "wake_and_scarf",
+        "once_per_day": true,
+        "automatic_exploration": false
+      },
+      {
+        "id": "work",
+        "start": "09:00",
+        "end": "11:30",
+        "action": "notebook_and_water",
+        "water_cooldown_minutes": 20,
+        "automatic_exploration": true
+      },
+      {
+        "id": "noon",
+        "start": "11:30",
+        "end": "13:00",
+        "action": "grass_snack_and_rest",
+        "snack_once_per_day": true,
+        "automatic_exploration": false
+      },
+      {
+        "id": "afternoon",
+        "start": "13:00",
+        "end": "18:00",
+        "action": "water_plant",
+        "watering_once_per_day": true,
+        "automatic_exploration": true
+      },
+      {
+        "id": "evening",
+        "start": "18:00",
+        "end": "21:00",
+        "action": "ball_or_bubbles",
+        "automatic_exploration": true
+      },
+      {
+        "id": "night",
+        "start": "21:00",
+        "end": "23:00",
+        "action": "book_and_yawn",
+        "review_invites_per_day": 1,
+        "automatic_exploration": false
+      },
+      {
+        "id": "sleep",
+        "start": "23:00",
+        "end": "06:00",
+        "action": "blanket_and_breathing",
+        "automatic_exploration": false
+      }
+    ]
+  },
+  "animation": {
+    "micro_idle_interval_seconds": [
+      18,
+      35
+    ],
+    "idle_scene_interval_seconds": [
+      90,
+      180
+    ],
+    "idle_scene_duration_seconds": [
+      6,
+      14
+    ],
+    "input_idle_required_seconds": 10,
+    "proactive_bubbles_per_day": 3,
+    "proactive_bubble_min_interval_minutes": 60,
+    "review_invite_disable_after_ignored": 3
+  },
+  "exploration": {
+    "enabled_by_default": false,
+    "application_edge_exploration_opt_in": true,
+    "scope": "overlay_only_no_content_capture",
+    "window_edge_logical_area": [
+      240,
+      120
+    ],
+    "default_fallback": "stationary_mat",
+    "reward_attempts_per_account_day": 3,
+    "reward_date_timezone": "account_fixed",
+    "day_assignment": "attempt_started_at",
+    "valid_presence_recent_input_seconds": 300,
+    "ready_after_unique_minutes": 30,
+    "pending_slots": 1,
+    "stored_progress_cap_minutes": 60,
+    "auto_check_unique_minutes": [
+      35,
+      40,
+      45,
+      50,
+      55
+    ],
+    "auto_check_probability": 0.3,
+    "force_ready_at_unique_minutes": 60,
+    "all_checks_once_per_progress_node": true,
+    "unsafe_conditions_preserve_ready": true,
+    "reset_progress_on_attempt_start": true,
+    "stages": [
+      {
+        "id": "discover",
+        "seconds": [
+          2,
+          2
+        ]
+      },
+      {
+        "id": "pack",
+        "seconds": [
+          2,
+          2
+        ]
+      },
+      {
+        "id": "walk",
+        "seconds": [
+          5,
+          8
+        ]
+      },
+      {
+        "id": "probe",
+        "seconds": [
+          3,
+          3
+        ]
+      },
+      {
+        "id": "dig",
+        "seconds": [
+          4,
+          6
+        ]
+      },
+      {
+        "id": "reveal",
+        "seconds": [
+          2,
+          4
+        ]
+      },
+      {
+        "id": "return",
+        "seconds": [
+          3,
+          3
+        ]
+      }
+    ],
+    "reward_fixed_at": "transactional_attempt_creation",
+    "reward_claim": "automatic",
+    "offline_hub_mode": "replay_existing_or_cosmetic_only",
+    "local_to_hub_inventory_migration": "explicit_choice_separate_profiles_v1"
+  },
+  "rewards": {
+    "pool_version": "proposal-1",
+    "draws_per_attempt": 1,
+    "base_weight_total": 10000,
+    "base_pool": [
+      {
+        "id": "exploration_xp",
+        "weight": 4500,
+        "amount": 8
+      },
+      {
+        "id": "stardust",
+        "weight": 2500,
+        "amount": 3
+      },
+      {
+        "id": "common",
+        "weight": 2000,
+        "amount": 1
+      },
+      {
+        "id": "fine",
+        "weight": 700,
+        "amount": 1
+      },
+      {
+        "id": "rare",
+        "weight": 250,
+        "amount": 1
+      },
+      {
+        "id": "legendary",
+        "weight": 50,
+        "amount": 1
+      }
+    ],
+    "rarity_order": [
+      "common",
+      "fine",
+      "rare",
+      "legendary"
+    ],
+    "pity_priority": [
+      "legendary",
+      "rare_or_above",
+      "any_accessory"
+    ],
+    "pity": [
+      {
+        "id": "legendary",
+        "trigger_after_consecutive_misses": 199,
+        "guaranteed_by_attempt": 200,
+        "pool": {
+          "legendary": 1
+        },
+        "reset_on": [
+          "legendary"
+        ]
+      },
+      {
+        "id": "rare_or_above",
+        "trigger_after_consecutive_misses": 39,
+        "guaranteed_by_attempt": 40,
+        "pool": {
+          "rare": 250,
+          "legendary": 50
+        },
+        "reset_on": [
+          "rare",
+          "legendary"
+        ]
+      },
+      {
+        "id": "any_accessory",
+        "trigger_after_consecutive_misses": 4,
+        "guaranteed_by_attempt": 5,
+        "pool": {
+          "common": 2000,
+          "fine": 700,
+          "rare": 250,
+          "legendary": 50
+        },
+        "reset_on": [
+          "common",
+          "fine",
+          "rare",
+          "legendary"
+        ]
+      }
+    ],
+    "duplicate_resets_pity": true,
+    "prefer_unowned_within_rarity": true,
+    "within_pool_selection": "uniform",
+    "duplicate_stardust": {
+      "common": 2,
+      "fine": 6,
+      "rare": 20,
+      "legendary": 80
+    },
+    "craft_cost_stardust": {
+      "common": 12,
+      "fine": 40,
+      "rare": 150,
+      "legendary": 600
+    },
+    "crafting_updates_pity": false,
+    "manual_dismantling": false,
+    "xp_destination": "separate_confirmed_exploration_ledger",
+    "max_exploration_xp_per_account_day": 24,
+    "profession_or_age_xp": false,
+    "theme_affects_odds": false,
+    "milestones": [
+      {
+        "attempts": 1,
+        "reward": "cloth_bag"
+      },
+      {
+        "attempts": 10,
+        "reward": "small_shovel"
+      },
+      {
+        "attempts": 30,
+        "reward": "folded_map"
+      },
+      {
+        "attempts": 100,
+        "reward": "sort_collection_animation"
+      },
+      {
+        "attempts": 365,
+        "reward": "exploration_badge"
+      }
+    ]
+  },
+  "equipment": {
+    "max_layers": 3,
+    "layers": [
+      "body",
+      "small_accessory",
+      "carried_prop"
+    ],
+    "slot_conflicts": [
+      [
+        "cape",
+        "backpack"
+      ]
+    ],
+    "hide_on_risk_if_occluding": [
+      "eyes",
+      "bell"
+    ]
+  },
+  "items": [
+    {
+      "id": "leaf_pin",
+      "name": "小叶胸针",
+      "rarity": "common",
+      "slot": "chest"
+    },
+    {
+      "id": "cloth_tail_knot",
+      "name": "布结尾饰",
+      "rarity": "common",
+      "slot": "tail"
+    },
+    {
+      "id": "wood_bell_clasp",
+      "name": "圆木铃扣",
+      "rarity": "common",
+      "slot": "bell"
+    },
+    {
+      "id": "seed_bag",
+      "name": "种子挎包",
+      "rarity": "fine",
+      "slot": "backpack"
+    },
+    {
+      "id": "copper_monocle",
+      "name": "铜边单片镜",
+      "rarity": "fine",
+      "slot": "eyes"
+    },
+    {
+      "id": "fluorite_lamp",
+      "name": "萤石灯坠",
+      "rarity": "fine",
+      "slot": "bell"
+    },
+    {
+      "id": "cloud_scarf",
+      "name": "云纹围巾",
+      "rarity": "rare",
+      "slot": "scarf"
+    },
+    {
+      "id": "crescent_earring",
+      "name": "月牙耳坠",
+      "rarity": "rare",
+      "slot": "ear"
+    },
+    {
+      "id": "sand_compass",
+      "name": "星砂罗盘",
+      "rarity": "rare",
+      "slot": "backpack"
+    },
+    {
+      "id": "galaxy_cape",
+      "name": "星河斗篷",
+      "rarity": "legendary",
+      "slot": "cape"
+    },
+    {
+      "id": "season_crown",
+      "name": "四季花冠",
+      "rarity": "legendary",
+      "slot": "head"
+    },
+    {
+      "id": "time_watch",
+      "name": "时光怀表",
+      "rarity": "legendary",
+      "slot": "chest"
+    }
+  ]
+}
